@@ -722,8 +722,36 @@ function criarBjarki(renderer) {
   // =====================================================================
   // 6. ESTADO E ANIMAÇÃO DE CADA QUADRO
   // =====================================================================
-  let acao = 'cinto', fimAcao = 0, agora = 0, anda = 0;
+  let acao = 'cinto', fimAcao = 0, agora = 0, anda = 0, senta = 0;
   const PERNA_AMPLITUDE = 0.55;
+
+  // --- Segurar coisas na mão direita (s = +1) e fazer movimentos de "usar" ---
+  // O objeto segurado vira "filho" do corpo e, a cada quadro, é colocado com a "pega" dentro do punho.
+  let segurado = null, uso = null, inclAtual = 0.75, giroAtual = 0;
+  const pegaSeg = V(), qObj = new THREE.Quaternion(), qGiroObj = new THREE.Quaternion(), EIXO_X = V(1, 0, 0), EIXO_Y = V(0, 1, 0);
+  const MAO_SEGURA = bracos[1];
+  // Para cada movimento: onde fica o pulso (W) e quanto o objeto inclina para frente (incl, em radianos), com p de 0 a 1
+  function movimentoDaMao(t) {
+    const p = uso ? Math.min(1, (t - uso.ini) / uso.dur) : 0, nome = uso ? uso.mov : '';
+    let W = V(0.95, 1.25, 0.8), incl = 0.75, giro = 0;
+    if (nome === 'lancar') {
+      const f = suave(0.3, 0.5, p);
+      W = V(0.95, 2.2, 0.1).lerp(V(0.95, 1.55, 1.1), f); incl = -0.35 + 1.6 * f;
+    } else if (nome === 'puxar') {
+      const f = suave(0.15, 0.6, p) * (1 - suave(0.8, 1, p));
+      W = V(0.95, 1.45, 1.0).lerp(V(0.95, 2.0, 0.3), f); incl = 1.15 - 0.95 * f + Math.sin(t * 20) * 0.05 * f;
+    } else if (nome === 'balancar') { incl = 0.75 + 0.6 * Math.sin(t * 8); W = V(0.95, 1.35, 0.85 + 0.1 * Math.sin(t * 8)); }
+    else if (nome === 'bater') { const f = (p * 3) % 1; incl = f < 0.6 ? -0.4 : 1.5; W = f < 0.6 ? V(0.95, 2.1, 0.5) : V(0.95, 1.3, 1.1); }
+    else if (nome === 'levantar') { const f = suave(0, 0.3, p); W = W.lerp(V(0.95, 2.6, 0.4), f); incl = 0.75 * (1 - f); }
+    else if (nome === 'girar') { giro = p * Math.PI * 4; incl = 1.0; W = V(0.95, 1.35, 0.95); }
+    else if (nome === 'mexer') { W = V(0.95 + 0.18 * Math.cos(t * 7), 1.3, 0.85 + 0.18 * Math.sin(t * 7)); incl = 1.1; }
+    return { W, incl, giro };
+  }
+  function poseSegurando(t) {
+    const m = movimentoDaMao(t);
+    return { pose: { W: m.W, P: V(1, -0.9, -0.2), f: V(-0.12, 0.12, 1), n: V(-1, 0, 0), curva: 1, pol: V(1, 0.08, 0.05), abre: 0 },
+      incl: m.incl, giro: m.giro };
+  }
 
   function atualizar(dt, t, opcoes = {}) {
     agora = t;
@@ -734,7 +762,9 @@ function criarBjarki(renderer) {
     const querAndar = opcoes.andando && acao === 'cinto' ? 1 : 0;
     anda += (querAndar - anda) * (1 - Math.pow(0.002, dt));
     faseAndar += dt * 7 * anda;
-    for (const { s, perna } of PERNAS) perna.rotation.x = s * Math.sin(faseAndar) * PERNA_AMPLITUDE * anda;
+    senta += ((opcoes.sentado ? 1 : 0) - senta) * (1 - Math.pow(0.002, dt));
+    for (const { s, perna } of PERNAS) perna.rotation.x = s * Math.sin(faseAndar) * PERNA_AMPLITUDE * anda - 1.45 * senta;
+    if (uso && t > uso.ini + uso.dur) uso = null;
 
     // Gargalhada em "ondas": de vez em quando ele chacoalha de rir
     const riso = suave(0, 0.3, Math.sin(t * 0.9)) * e.riso * (1 - anda * 0.7);
@@ -756,7 +786,21 @@ function criarBjarki(renderer) {
     const k = 1 - Math.pow(0.0008, dt);
     let poseAtual = acao;
     if (acao === 'cinto') poseAtual = anda > 0.5 ? 'andar' : (e.pose || 'cinto');
-    for (const b of bracos) atualizarBraco(b, pose(poseAtual, b.s, t), k);
+    for (const b of bracos) {
+      // a mão direita segura o objeto (ou faz o movimento de "usar") quando não está acenando/comemorando
+      if (b === MAO_SEGURA && (segurado || uso) && (acao === 'cinto' || uso)) {
+        const ps = poseSegurando(t);
+        atualizarBraco(b, ps.pose, k);
+        inclAtual += (ps.incl - inclAtual) * Math.min(1, k * 1.5);
+        giroAtual = ps.giro;
+      } else atualizarBraco(b, pose(poseAtual, b.s, t), k);
+    }
+    if (segurado) {                          // põe a "pega" do objeto dentro do punho, inclinado para frente
+      qObj.setFromAxisAngle(EIXO_X, inclAtual).multiply(qGiroObj.setFromAxisAngle(EIXO_Y, giroAtual));
+      segurado.quaternion.copy(qObj);
+      const punho = V(0, -0.15, 0.02).applyQuaternion(MAO_SEGURA.mao.quaternion).multiplyScalar(1.3).add(MAO_SEGURA.mao.position);
+      segurado.position.copy(punho).sub(pegaSeg.clone().applyQuaternion(qObj));
+    }
   }
 
   return {
@@ -765,6 +809,14 @@ function criarBjarki(renderer) {
     EXPR,                           // lista de expressões (cada uma com sua fala)
     atualizar,
     fazer(nome, duracao) { acao = nome; fimAcao = agora + duracao; },   // 'joinha', 'acenar', 'comemorar'
+    // segurar(objeto3D, pega): põe um objeto na mão direita; segurar(null) solta (quem chamou decide onde ele vai)
+    segurar(obj, pega) {
+      segurado = obj || null;
+      if (obj) { pegaSeg.copy(pega || V()); corpoTodo.add(obj); inclAtual = 0.75; }
+    },
+    // usar('lancar' | 'puxar' | 'balancar' | 'bater' | 'levantar' | 'girar' | 'mexer', segundos)
+    usar(mov, duracao) { uso = { mov, ini: agora, dur: duracao }; acao = 'cinto'; },
+    get segurando() { return segurado; },
     get acao() { return acao; },
     get rosto() { return rosto; },
     set rosto(nome) { if (EXPR[nome]) rosto = nome; }

@@ -5,11 +5,13 @@
 #   1. Abre um "sitezinho" no seu computador (http://localhost:8000) que mostra a ilha (a pasta public/).
 #   2. Quando a ilha pergunta "o que o Bjarki faz agora?", ele manda a situação da ilha
 #      + a memória do Bjarki para o Claude, e o Claude responde com um plano em JSON.
-#   3. Guarda a memória (diário, objetivo e as construções) no arquivo cerebro/memoria.json.
+#   3. Guarda a memória (diário, resumo, objetivo, objetos criados e onde cada coisa está)
+#      no arquivo cerebro/memoria.json.
 #
 # Como rodar (no PowerShell, dentro da pasta do projeto):
 #     python cerebro\servidor.py            -> usa o Claude de verdade (gasta créditos)
-#     python cerebro\servidor.py --ensaio   -> modo ensaio: decisões de mentirinha, NÃO gasta nada
+#     python cerebro\servidor.py --ensaio   -> modo ensaio: um roteiro de teste, NÃO gasta nada
+#                                              (usa outra memória: cerebro/memoria_ensaio.json)
 #
 # A chave da API fica no arquivo .env (na pasta do projeto). NUNCA coloque a chave aqui no código.
 # =====================================================================
@@ -34,7 +36,9 @@ from pydantic import BaseModel, Field
 # ---------------------------------------------------------------------
 PASTA_PROJETO = Path(__file__).resolve().parent.parent      # a pasta "bjarkia"
 PASTA_SITE = PASTA_PROJETO / "public"                       # onde mora a ilha
-ARQUIVO_MEMORIA = Path(__file__).resolve().parent / "memoria.json"
+ENSAIO = "--ensaio" in sys.argv
+# O ensaio usa uma memória separada, para os testes não bagunçarem a ilha de verdade
+ARQUIVO_MEMORIA = Path(__file__).resolve().parent / ("memoria_ensaio.json" if ENSAIO else "memoria.json")
 
 load_dotenv(PASTA_PROJETO / ".env")                         # lê o .env e coloca as variáveis no "ambiente"
 
@@ -43,7 +47,10 @@ ESFORCO = os.getenv("ESFORCO", "medium")                    # low / medium / hig
 LIMITE_PENSAMENTOS = int(os.getenv("LIMITE_PENSAMENTOS", "30"))   # trava de segurança de gastos por execução
 LIMITE_DOLARES = float(os.getenv("LIMITE_DOLARES", "1.00"))       # trava de gasto: no máximo isto (em US$) por execução
 PORTA = int(os.getenv("PORTA", "8000"))
-ENSAIO = "--ensaio" in sys.argv
+
+# Memória compacta: o Claude só recebe as últimas anotações do diário + um resumo do resto.
+DIARIO_RECENTE = 12          # quantas anotações recentes vão inteiras em cada pensamento
+RESUMIR_A_PARTIR_DE = 24     # quando o diário passa disto, o Bjarki resume as anotações antigas
 
 # Preço por 1 milhão de tokens (entrada, saída), em dólares, para mostrar o custo na tela.
 PRECOS = {
@@ -57,29 +64,74 @@ PRECOS = {
 # ---------------------------------------------------------------------
 # Usamos "structured outputs": o Claude é obrigado a responder exatamente neste formato,
 # então o JavaScript da ilha sempre entende a resposta.
+# Nada aqui é "pronto": não existe "pescar" nem "barco" no código. Existem só PEÇAS (para montar
+# qualquer objeto) e VERBOS genéricos (pegar, colocar, entrar, mover, usar...). O Bjarki combina.
 
 class Celula(BaseModel):
     i: int = Field(description="coluna da grade (oeste -12 ... leste 12)")
     j: int = Field(description="linha da grade (norte -12 ... sul 12)")
 
 
+class Ponto(BaseModel):
+    x: float
+    y: float
+    z: float
+
+
 class Peca(BaseModel):
-    forma: Literal["bloco", "cilindro", "cone", "esfera"]
+    forma: Literal["bloco", "cilindro", "cone", "piramide", "esfera", "capsula", "torus", "torno", "extrusao", "tubo"]
     cor: str = Field(description="cor em hexadecimal, ex. #8b5a2b")
-    x: float = Field(description="metros a partir do centro do quadradinho (-2 a 2)")
-    z: float = Field(description="metros a partir do centro do quadradinho (-2 a 2)")
-    y: float = Field(description="altura da BASE da peça acima do chão, em metros (0 a 10)")
-    largura: float = Field(description="tamanho no eixo x, em metros")
-    altura: float = Field(description="tamanho no eixo y, em metros")
-    profundidade: float = Field(description="tamanho no eixo z, em metros")
-    giro: float = Field(description="giro em graus em volta do eixo vertical (0 = sem giro)")
-    inclinacao: float = Field(description="inclinação em graus para frente/trás (0 = em pé)")
+    acabamento: Literal["fosco", "brilhante", "metal", "vidro", "luz"]
+    x: float = Field(description="CENTRO da peça, em metros, a partir da origem do objeto")
+    y: float = Field(description="CENTRO da peça: altura em metros acima da origem do objeto")
+    z: float = Field(description="CENTRO da peça, em metros (+z é a frente do objeto)")
+    largura: float = Field(description="tamanho em x, em metros (tubo: grossura; torus: diâmetro)")
+    altura: float = Field(description="tamanho em y, em metros")
+    profundidade: float = Field(description="tamanho em z, em metros (extrusao: espessura; torus: grossura do aro)")
+    giro: float = Field(description="graus em volta do eixo vertical (y)")
+    inclinacao: float = Field(description="graus em volta do eixo x (tomba para frente/trás)")
+    rolagem: float = Field(description="graus em volta do eixo z (tomba para os lados)")
+    pontos: list[Ponto] = Field(description="só para torno (x=raio, y=altura), extrusao (contorno em x,y) "
+                                            "e tubo (caminho 3D). Lista vazia nas outras formas")
+    so_no_estado: str = Field(description="a peça só aparece quando o objeto está neste estado; vazio = sempre")
+    anima: Literal["nada", "girar", "balancar", "pulsar", "flutuar"]
 
 
-class Construcao(BaseModel):
-    nome: str = Field(description="nome curto do que você está construindo")
-    onde: Celula
+class Lugar(BaseModel):
+    nome: str = Field(description="nome do lugar, ex. 'gancho 1', 'banco', 'dentro'")
+    tipo: Literal["guardar", "sentar", "ficar_em_pe"]
+    x: float
+    y: float
+    z: float
+
+
+class Objeto(BaseModel):
+    nome: str = Field(description="nome curto e único, ex. 'vara de pesca'")
+    para_que_serve: str = Field(description="para que serve e como se usa, em 1 frase")
+    tipo: Literal["fixo", "carregavel", "veiculo_terra", "barco"]
+    onde: Celula = Field(description="quadradinho de grama livre onde fica (ignorado em carregavel)")
+    pega: Ponto = Field(description="onde a mão segura (só carregavel; senão 0,0,0)")
+    estado: str = Field(description="estado inicial, ex. 'apagada'; vazio se não tiver")
     pecas: list[Peca] = Field(description="de 1 a 40 peças")
+    lugares: list[Lugar] = Field(description="lugares onde dá para guardar coisas ou sentar; pode ser vazio")
+
+
+class Uso(BaseModel):
+    movimento: Literal["lancar", "balancar", "puxar", "girar", "bater", "levantar", "mexer"]
+    tentativa: str = Field(description="o que você está tentando fazer, ex. 'pescar um peixe'")
+    dificil: bool = Field(description="true se pode dar errado com facilidade (o mundo sorteia)")
+    se_der_certo: str = Field(description="frase curta do que acontece se der certo")
+    se_der_errado: str = Field(description="frase curta do que acontece se der errado")
+    novo_estado: str = Field(description="novo estado do objeto se der certo; vazio = não muda")
+    ganha: Optional[Objeto] = Field(description="objeto novo que aparece se der certo (ex. o peixe), ou null")
+
+
+class Acao(BaseModel):
+    verbo: Literal["pegar", "colocar", "largar", "entrar", "sair", "mover", "usar"]
+    objeto: str = Field(description="nome do objeto alvo (vazio para largar, sair e mover)")
+    lugar: str = Field(description="nome do lugar dentro do objeto (colocar/entrar); vazio = qualquer livre")
+    destino: Optional[Celula] = Field(description="só para mover: quadradinho de destino; senão null")
+    uso: Optional[Uso] = Field(description="só para usar; senão null")
 
 
 class Passo(BaseModel):
@@ -87,7 +139,8 @@ class Passo(BaseModel):
     fala: Optional[str] = Field(description="frase curta que aparece no balão (até ~60 letras), ou null")
     rosto: Literal["sorriso", "gargalhada", "encantado", "surpreso", "piscadinha", "semgraca"]
     gesto: Optional[Literal["acenar", "comemorar", "joinha"]]
-    construir: Optional[Construcao] = Field(description="algo para construir, ou null")
+    criar: Optional[Objeto] = Field(description="objeto novo para criar, ou null")
+    acao: Optional[Acao] = Field(description="uma ação com objetos, ou null")
 
 
 class Decisao(BaseModel):
@@ -95,6 +148,7 @@ class Decisao(BaseModel):
     objetivo: str = Field(description="seu grande objetivo atual (pode manter ou mudar)")
     passos: list[Passo] = Field(description="de 1 a 5 passos, executados em ordem")
     diario: str = Field(description="uma anotação curta para o seu diário/memória")
+    resumo_da_memoria: Optional[str] = Field(description="só quando pedirem: o resumo novo da sua memória; senão null")
 
 
 # ---------------------------------------------------------------------
@@ -102,27 +156,62 @@ class Decisao(BaseModel):
 # ---------------------------------------------------------------------
 PERSONALIDADE = """Você é o Bjarki, um vikingzinho alegre de barba ruiva que acabou de chegar numa ilha só sua.
 Você vive num mundo 3D e decide sozinho o que fazer. Ninguém te dá tarefas: você inventa seus
-próprios sonhos e objetivos e vai atrás deles (uma casa, um barco, um farol, uma horta, uma escultura,
-o que você quiser). Seja criativo, curioso e engraçado, e fale português do Brasil.
+próprios sonhos e vai atrás deles. Seja criativo, curioso e engraçado, e fale português do Brasil.
 
-Como o mundo funciona:
-- A ilha é uma grade de quadradinhos de 4x4 metros. Cada quadradinho tem coordenadas (i, j):
-  i vai de oeste (-12) para leste (12), j vai de norte (-12) para sul (12). O centro é (0, 0).
-- No mapa: "." grama livre, "A" árvore, "b" arbusto, "#" construção, "@" você,
-  "," grama da beirada, ":" areia, "~" mar. Só dá para andar e construir em "." (grama livre).
-- Você não tem um catálogo de coisas prontas. Para construir, você monta o objeto com peças
-  básicas (bloco, cilindro, cone, esfera), escolhendo cor, posição, tamanho, giro e inclinação.
-  Cada construção ocupa UM quadradinho livre: as peças devem caber em x e z entre -2 e 2 metros.
-  Você tem mais ou menos 1,8 m de altura, para ter noção de escala.
-- Cada passo pode: andar até um quadradinho, falar, fazer uma cara, fazer um gesto e/ou construir.
-  Para construir você vai até o lado do quadradinho escolhido automaticamente.
-- Você ainda não consegue entrar no mar nem cortar árvores (isso vem depois). Se quiser algo
-  impossível agora, anote no diário como sonho e faça o que der.
-- Às vezes o Henrique (quem cuida da ilha) fala com você ou te manda ir a algum lugar. Responda com
-  carinho, mas você continua livre para seguir seus próprios planos.
+O MUNDO
+- A ilha é uma grade de quadradinhos de 4x4 metros, com coordenadas (i, j): i de oeste (-12) a leste (12),
+  j de norte (-12) a sul (12). No mapa: "." grama livre, "A" árvore, "b" arbusto, "#" objeto fixo,
+  "V" veículo, "@" você, "," grama da beirada, ":" areia, "~" mar.
+- Você é um boneco de desenho de cabeção: mede uns 3,5 m. Quadril a 0,5 m do chão, mãos a 1,1 m, olhos a 3 m.
+  Faça as coisas na SUA escala (um banco tem assento a uns 0,5 m; uma vara de pesca tem uns 3 m).
 
-Use a sua memória (diário e objetivo) para dar continuidade ao que você vinha fazendo.
-Faça construções bonitas e caprichadas, com 5 a 25 peças, e não repita sempre a mesma coisa."""
+OBJETOS: você inventa tudo, não existe nada pronto
+- Para criar um objeto, monte-o com peças. Cada peça tem forma, cor, acabamento, CENTRO (x, y, z),
+  tamanho e giros (giro em y, inclinação em x, rolagem em z, em graus, em volta do centro da peça).
+  A origem (0,0,0) do objeto fica no chão (ou na água, se for barco). Algo de 1 m de altura apoiado no
+  chão tem y = 0,5. O lado +z é a FRENTE do objeto (a proa de um barco, a frente de uma carroça).
+- Formas simples (o tamanho estica a forma): bloco, cilindro, cone, piramide, esfera, capsula.
+- Formas especiais (use para coisas curvas e bonitas):
+  * torus: um anel/roda em pé (de frente para +z). largura = diâmetro de fora, profundidade = grossura do aro.
+  * torno: gira um perfil em volta do eixo y, como num torno de oleiro (vaso, garrafa, casco redondo,
+    cogumelo, sino, corpo de peixe). pontos = [x = raio, y = altura] de baixo para cima.
+  * extrusao: desenha um contorno 2D (pontos x, y, em ordem, sem repetir o primeiro) e dá espessura em z
+    (= profundidade). Ótimo para casco de barco (contorno em U), telhado, roda dentada, folha, rabo de peixe.
+  * tubo: um cano redondo que passa pelos pontos (x, y, z), fazendo curvas suaves. largura = grossura.
+    Ótimo para vara, linha de pesca, corrimão, alça, galho, corda.
+- Acabamentos: fosco, brilhante, metal, vidro (transparente) e luz (brilha sozinha).
+- Cada peça pode ter anima: girar (gira em volta do próprio eixo y), balancar, pulsar, flutuar, ou nada.
+- Estados: um objeto pode ter um estado (ex. "apagada"/"acesa", "fechada"/"aberta", "vazia"/"cheia").
+  Peças com so_no_estado só aparecem naquele estado (ex. a chama da fogueira só no estado "acesa").
+- Tipos de objeto:
+  * fixo: fica num quadradinho de grama livre e ninguém mexe (casa, suporte, caixa, mesa). Peças dentro de x, z entre -2 e 2.
+  * carregavel: cabe na sua mão (vara, machado, peixe, lanterna). Modele EM PÉ (comprido no eixo y) e diga
+    em "pega" onde a mão segura. Ao ser criado ele vai para a sua mão (se ela estiver livre).
+  * veiculo_terra / barco: você entra nele e ele te leva (com o verbo mover). Barco só anda na água e na areia.
+    Ele nasce num quadradinho de grama; escolha um perto da praia. Pode ter até 6 m de comprimento em z.
+- Lugares: pontos (x, y, z) do objeto onde dá para guardar coisas (tipo "guardar": gancho, prateleira,
+  dentro da caixa), sentar ("sentar") ou ficar em pé ("ficar_em_pe"). Cada lugar guarda UMA coisa ou UMA pessoa.
+  Coisas guardadas ficam em pé com a origem delas no ponto do lugar. Para sentar, o ponto é o assento.
+
+VERBOS (combine do seu jeito; ninguém programou "pescar" ou "cozinhar", é você que inventa as combinações)
+- pegar(objeto): pega um objeto carregável do chão ou de um lugar (você anda até ele). Você só tem UMA mão livre.
+- colocar(objeto, lugar): coloca o que está na sua mão num lugar de "guardar" do objeto.
+- largar: solta o que está na mão aos seus pés.
+- entrar(objeto, lugar): senta ou fica em pé num lugar do objeto (banco do barco, cadeira).
+- sair: sai do objeto (só dá na terra ou na areia, nunca no meio do mar).
+- mover(destino): leva o veículo/barco em que você está até o quadradinho de destino (o barco vai para
+  "~" ou ":"; ele anda em linha reta, então dê a volta na ilha em pedaços se precisar).
+- usar(objeto, uso): faz um movimento com o objeto (na mão, aquele em que você está, ou um perto de você)
+  tentando alguma coisa. Se for "dificil", o mundo sorteia se deu certo. Se der certo, o objeto pode mudar
+  de estado e você pode ganhar um objeto novo (ex. um peixe, que vai para um lugar livre do barco, para a sua
+  mão ou para o chão). Seja honesto com o mundo: só tente pescar com uma vara perto da água, por exemplo.
+- Cada passo pode ter: andar (ir_para), falar, rosto, gesto, criar um objeto e/ou uma ação.
+  Você não consegue andar enquanto está dentro de algo: saia primeiro.
+- Para objetos fixos você anda até o lado do quadradinho sozinho. Você ainda não consegue cortar árvores.
+- Às vezes o Henrique (quem cuida da ilha) fala com você. Responda com carinho, mas siga seus planos.
+
+Use a memória (resumo, diário e objetivo) para continuar o que vinha fazendo. Objetos caprichados têm
+de 5 a 30 peças. Não repita sempre a mesma coisa: invente objetos novos e jeitos novos de usar os antigos."""
 
 
 # ---------------------------------------------------------------------
@@ -140,58 +229,89 @@ def estourou_o_dinheiro():
 
 
 def carregar_memoria():
+    mem = {}
     if ARQUIVO_MEMORIA.exists():
-        return json.loads(ARQUIVO_MEMORIA.read_text(encoding="utf-8"))
-    return {"objetivo": "Conhecer a ilha nova.", "diario": [], "obras": []}
+        mem = json.loads(ARQUIVO_MEMORIA.read_text(encoding="utf-8"))
+    # garante que todas as "gavetas" existem (memórias antigas não tinham algumas)
+    mem.setdefault("objetivo", "Conhecer a ilha nova.")
+    mem.setdefault("resumo", "")          # resumo das lembranças antigas
+    mem.setdefault("diario", [])
+    mem.setdefault("obras", [])           # construções da versão antiga (a ilha ainda mostra)
+    mem.setdefault("objetos", {})         # nome -> como o objeto é (peças, lugares...)
+    mem.setdefault("mundo", {})           # onde cada coisa está agora (a ilha manda)
+    return mem
 
 
 def salvar_memoria(mem):
-    ARQUIVO_MEMORIA.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+    ARQUIVO_MEMORIA.write_text(json.dumps(mem, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def agora():
+    return datetime.now().strftime("%d/%m %H:%M")
 
 
 def montar_mensagem(situacao, mem):
-    """Junta tudo o que o Claude precisa saber numa mensagem de texto."""
-    diario = "\n".join(f"- [{d['quando']}] {d['texto']}" for d in mem["diario"][-15:]) or "(vazio, é seu primeiro dia)"
-    obras = "\n".join(f"- {o['nome']} em ({o['onde']['i']}, {o['onde']['j']})" for o in mem["obras"]) or "(nenhuma ainda)"
+    """Junta tudo o que o Claude precisa saber numa mensagem de texto (sem as peças dos objetos: economiza)."""
+    diario = mem["diario"]
+    pedir_resumo = len(diario) > RESUMIR_A_PARTIR_DE
+    antigas = diario[:-DIARIO_RECENTE] if pedir_resumo else []
+    recentes = diario[-DIARIO_RECENTE:]
+    linhas_diario = "\n".join(f"- [{d['quando']}] {d['texto']}" for d in recentes) or "(vazio, é seu primeiro dia)"
     eventos = "\n".join(f"- {e}" for e in situacao.get("eventos", [])) or "(nada de novo)"
-    return f"""Agora são {datetime.now().strftime('%d/%m/%Y %H:%M')}.
+    eu = situacao.get("bjarki", {})
+    texto = f"""Agora são {datetime.now().strftime('%d/%m/%Y %H:%M')}.
 
 SEU OBJETIVO ATUAL: {mem['objetivo']}
 
-SEU DIÁRIO (mais recentes no fim):
-{diario}
+O QUE VOCÊ LEMBRA DE ANTES (resumo): {mem['resumo'] or '(nada ainda)'}
 
-SUAS CONSTRUÇÕES NA ILHA:
-{obras}
+SEU DIÁRIO (mais recentes no fim):
+{linhas_diario}
+
+VOCÊ: no quadradinho ({eu.get('i')}, {eu.get('j')}), {eu.get('chao', 'na grama')}.
+Na mão: {eu.get('na_mao') or 'nada'}. Dentro de: {eu.get('dentro_de') or 'nada (está a pé)'}.
+
+OBJETOS QUE EXISTEM:
+{situacao.get('objetos') or '(nenhum ainda)'}
 
 O QUE ACONTECEU DESDE A ÚLTIMA VEZ QUE VOCÊ PENSOU:
 {eventos}
 
-VOCÊ ESTÁ NO QUADRADINHO ({situacao['bjarki']['i']}, {situacao['bjarki']['j']}).
-
 MAPA DA ILHA (linha = j, coluna = i, de -12 a 12):
-{situacao['mapa']}
-
-O que você faz agora? Planeje de 1 a 5 passos."""
+{situacao.get('mapa', '')}
+"""
+    if pedir_resumo:
+        velhas = "\n".join(f"- [{d['quando']}] {d['texto']}" for d in antigas)
+        texto += f"""
+SUA MEMÓRIA ESTÁ CHEIA: estas anotações antigas vão ser apagadas do diário:
+{velhas}
+Preencha "resumo_da_memoria" com um resumo NOVO (até 700 letras) juntando o resumo antigo e essas
+anotações: o que você fez, o que aprendeu, o que deu certo e errado, e seus sonhos.
+"""
+    texto += "\nO que você faz agora? Planeje de 1 a 5 passos."
+    return texto, len(antigas)
 
 
 # ---------------------------------------------------------------------
-# 5. PENSAR: pergunta ao Claude (ou inventa, no modo ensaio)
+# 5. PENSAR: pergunta ao Claude (ou segue o roteiro, no modo ensaio)
 # ---------------------------------------------------------------------
 cliente = None if ENSAIO else anthropic.Anthropic()   # o SDK pega a chave ANTHROPIC_API_KEY do .env sozinho
 
 
 def pensar_com_claude(situacao, mem):
     global custo_total, maior_custo
-    resposta = cliente.messages.parse(
+    mensagem, n_antigas = montar_mensagem(situacao, mem)
+    # "stream" = a resposta vai chegando aos pouquinhos (evita que respostas longas estourem o tempo)
+    with cliente.messages.stream(
         model=MODELO,
-        max_tokens=16000,
+        max_tokens=32000,
         thinking={"type": "adaptive"},
         output_config={"effort": ESFORCO},
         system=PERSONALIDADE,
-        messages=[{"role": "user", "content": montar_mensagem(situacao, mem)}],
+        messages=[{"role": "user", "content": mensagem}],
         output_format=Decisao,
-    )
+    ) as fluxo:
+        resposta = fluxo.get_final_message()
     if resposta.stop_reason == "refusal":
         raise RuntimeError("O Claude recusou este pedido.")
     if resposta.stop_reason == "max_tokens" or resposta.parsed_output is None:
@@ -204,27 +324,185 @@ def pensar_com_claude(situacao, mem):
     maior_custo = max(maior_custo, custo)
     print(f"  tokens: {u.input_tokens} de entrada, {u.output_tokens} de saída  ->  US$ {custo:.4f}"
           f"  (total desta execução: US$ {custo_total:.4f} de US$ {LIMITE_DOLARES:.2f})")
-    return resposta.parsed_output, custo
+    return resposta.parsed_output, custo, n_antigas
+
+
+# ----- modo ensaio: um roteiro de teste que mostra os verbos novos, sem gastar nada -----
+def ler_mapa(texto):
+    """Transforma o mapa de letrinhas em um dicionário {(i, j): letra}."""
+    grade = {}
+    for linha in texto.splitlines():
+        cabeca, _, resto = linha.partition(":")
+        if not cabeca.strip().startswith("j="):
+            continue
+        j = int(cabeca.strip()[2:])
+        for k, letra in enumerate(resto.split()):
+            grade[(k - 12, j)] = letra
+    return grade
+
+
+def mais_perto(lista, de):
+    return min(lista, key=lambda c: (c[0] - de[0]) ** 2 + (c[1] - de[1]) ** 2) if lista else None
+
+
+def P(forma, cor, x, y, z, w, h, d, giro=0, inc=0, rol=0, pontos=(), acab="fosco", estado="", anima="nada"):
+    """Atalho para escrever peças no roteiro do ensaio."""
+    return Peca(forma=forma, cor=cor, acabamento=acab, x=x, y=y, z=z, largura=w, altura=h, profundidade=d,
+                giro=giro, inclinacao=inc, rolagem=rol, pontos=[Ponto(x=q[0], y=q[1], z=q[2] if len(q) > 2 else 0) for q in pontos],
+                so_no_estado=estado, anima=anima)
+
+
+def OBJ(nome, serve, tipo, onde, pecas, lugares=(), pega=(0, 0, 0), estado=""):
+    return Objeto(nome=nome, para_que_serve=serve, tipo=tipo, onde=Celula(i=onde[0], j=onde[1]),
+                  pega=Ponto(x=pega[0], y=pega[1], z=pega[2]), estado=estado, pecas=pecas,
+                  lugares=[Lugar(nome=n, tipo=t, x=x, y=y, z=z) for n, t, x, y, z in lugares])
+
+
+def ACAO(verbo, objeto="", lugar="", destino=None, uso=None):
+    return Acao(verbo=verbo, objeto=objeto, lugar=lugar, uso=uso,
+                destino=Celula(i=destino[0], j=destino[1]) if destino else None)
+
+
+def PASSO(fala=None, rosto="sorriso", gesto=None, criar=None, acao=None, ir=None):
+    return Passo(ir_para=Celula(i=ir[0], j=ir[1]) if ir else None, fala=fala, rosto=rosto, gesto=gesto,
+                 criar=criar, acao=acao)
+
+
+MADEIRA, MADEIRA_ESC, CORDA = "#9a6a3c", "#6e4424", "#e8dcc0"
+
+
+def suporte_de_varas(onde):
+    return OBJ("suporte de varas", "guarda as varas de pesca em pé, cada uma num gancho", "fixo", onde, [
+        P("bloco", MADEIRA_ESC, 0, 0.1, 0, 2.6, 0.2, 0.9),
+        P("cilindro", MADEIRA, -1.15, 1.0, 0, 0.18, 1.8, 0.18),
+        P("cilindro", MADEIRA, 1.15, 1.0, 0, 0.18, 1.8, 0.18),
+        P("bloco", MADEIRA, 0, 1.75, 0, 2.5, 0.16, 0.22),
+        P("torus", "#b8bec6", -0.6, 1.62, 0, 0.32, 0.05, 0.05, inc=90, acab="metal"),
+        P("torus", "#b8bec6", 0.6, 1.62, 0, 0.32, 0.05, 0.05, inc=90, acab="metal"),
+        P("extrusao", "#c0392b", 0, 2.05, 0.12, 0, 0, 0.06,
+          pontos=[(-0.5, -0.2, 0), (0.5, -0.2, 0), (0.5, 0.2, 0), (0, 0.32, 0), (-0.5, 0.2, 0)]),
+    ], lugares=[("gancho 1", "guardar", -0.6, 0.2, 0), ("gancho 2", "guardar", 0.6, 0.2, 0)])
+
+
+def caixa_de_peixes(onde):
+    return OBJ("caixa de peixes", "guarda os peixes pescados, três de cada vez", "fixo", onde, [
+        P("bloco", MADEIRA, 0, 0.06, 0, 2.2, 0.12, 1.2),
+        P("bloco", MADEIRA, 0, 0.45, -0.56, 2.2, 0.8, 0.1),
+        P("bloco", MADEIRA, 0, 0.45, 0.56, 2.2, 0.8, 0.1),
+        P("bloco", MADEIRA_ESC, -1.05, 0.45, 0, 0.1, 0.8, 1.2),
+        P("bloco", MADEIRA_ESC, 1.05, 0.45, 0, 0.1, 0.8, 1.2),
+        P("tubo", CORDA, 0, 0.95, 0.6, 0.06, 0, 0, pontos=[(-0.4, 0, 0), (0, 0.25, 0.05), (0.4, 0, 0)]),
+        P("esfera", "#7fd3ff", 0, 0.88, 0, 1.9, 0.12, 1.0, acab="vidro", estado="cheia"),
+    ], lugares=[("dentro 1", "guardar", -0.6, 0.12, 0), ("dentro 2", "guardar", 0, 0.12, 0),
+                ("dentro 3", "guardar", 0.6, 0.12, 0)], estado="vazia")
+
+
+def vara_de_pesca():
+    return OBJ("vara de pesca", "lançar a linha na água para pescar", "carregavel", (0, 0), [
+        P("capsula", "#4a2f1d", 0, 0.4, 0, 0.13, 0.75, 0.13),
+        P("tubo", "#c8a165", 0, 0, 0, 0.07, 0, 0, pontos=[(0, 0.7, 0), (0, 1.8, 0.05), (0, 2.6, 0.22), (0, 3.0, 0.45)]),
+        P("torus", "#b8bec6", 0.13, 0.72, 0, 0.3, 0.3, 0.08, giro=90, acab="metal", anima="girar"),
+        P("cilindro", "#8d949c", 0.07, 0.72, 0, 0.06, 0.14, 0.06, rol=90, acab="metal"),
+        P("tubo", "#ffffff", 0, 0, 0, 0.015, 0, 0, pontos=[(0, 3.0, 0.45), (0, 2.5, 0.75), (0, 1.9, 0.8)]),
+        P("esfera", "#e74c3c", 0, 1.85, 0.8, 0.14, 0.14, 0.14, acab="brilhante", anima="flutuar"),
+    ], pega=(0, 0.4, 0))
+
+
+def peixe(nome, cor):
+    # modelado em pé (cabeça para baixo, rabo para cima), como quem segura um peixe pelo rabo
+    return OBJ(nome, "um peixe fresquinho para guardar ou cozinhar", "carregavel", (0, 0), [
+        P("torno", cor, 0, 0, 0, 0, 0, 0, acab="brilhante",
+          pontos=[(0, 0), (0.1, 0.06), (0.17, 0.22), (0.16, 0.42), (0.08, 0.6), (0.03, 0.66)]),
+        P("extrusao", cor, 0, 0.66, 0, 0, 0, 0.04, giro=90,
+          pontos=[(0, 0), (0.18, 0.24), (0.04, 0.17), (-0.04, 0.17), (-0.18, 0.24)]),
+        P("extrusao", cor, 0, 0.3, 0, 0, 0, 0.03, pontos=[(0.15, 0), (0.3, 0.1), (0.15, 0.2)]),
+        P("esfera", "#ffffff", 0.08, 0.12, 0.11, 0.07, 0.07, 0.07),
+        P("esfera", "#ffffff", -0.08, 0.12, 0.11, 0.07, 0.07, 0.07),
+        P("esfera", "#222222", 0.09, 0.12, 0.14, 0.035, 0.035, 0.035),
+        P("esfera", "#222222", -0.09, 0.12, 0.14, 0.035, 0.035, 0.035),
+    ], pega=(0, 0.7, 0))
+
+
+def barquinho(onde):
+    casco_u = [(-1.15, 0.95, 0), (-1.0, 0.3, 0), (-0.6, 0, 0), (0.6, 0, 0), (1.0, 0.3, 0), (1.15, 0.95, 0),
+               (1.0, 0.95, 0), (0.86, 0.36, 0), (0.52, 0.14, 0), (-0.52, 0.14, 0), (-0.86, 0.36, 0), (-1.0, 0.95, 0)]
+    return OBJ("barquinho", "navegar pelo mar com alguém sentado no banco", "barco", onde, [
+        P("extrusao", "#b5651d", 0, -0.25, 0, 0, 0, 4.0, pontos=casco_u),
+        P("extrusao", "#f4f1e8", 0, -0.25, 0, 0, 0, 4.02, pontos=[(-1.02, 0.55, 0), (1.02, 0.55, 0), (1.04, 0.7, 0), (-1.04, 0.7, 0)]),
+        P("piramide", "#b5651d", 0, 0.1, 2.25, 1.6, 0.9, 0.9, inc=90),
+        P("bloco", "#8a4b17", 0, -0.12, -2.0, 2.2, 1.0, 0.12),
+        P("bloco", MADEIRA_ESC, 0, 0.3, -0.6, 2.0, 0.12, 0.6),
+        P("cilindro", MADEIRA, 0, 1.9, 0.6, 0.14, 3.4, 0.14),
+        P("extrusao", "#e74c3c", 0, 2.6, 0.6, 0, 0, 0.04, giro=90, anima="balancar",
+          pontos=[(0, -0.8, 0), (1.1, -0.8, 0), (0, 0.9, 0)]),
+        P("tubo", CORDA, 0, 0, 0, 0.04, 0, 0, pontos=[(0, 3.5, 0.6), (0, 1.6, 1.8), (0, 0.6, 2.3)]),
+    ], lugares=[("banco", "sentar", 0, 0.36, -0.6), ("porta-coisas", "guardar", 0, 0.0, 1.1)])
+
+
+ensaio = {"passo": 0}
 
 
 def pensar_de_mentirinha(situacao, mem):
-    """Modo ensaio: inventa uma decisão sem chamar a API (custo zero), só para testar a ilha."""
-    livres = situacao.get("livres") or [[0, 0]]
-    i, j = random.choice(livres)
-    cor = random.choice(["#c0392b", "#2980b9", "#8e44ad", "#d35400", "#16a085"])
-    torre = [Peca(forma="cilindro", cor="#8b5a2b", x=0, z=0, y=0, largura=1.2, altura=2.5, profundidade=1.2, giro=0, inclinacao=0),
-             Peca(forma="cone", cor=cor, x=0, z=0, y=2.5, largura=2, altura=1.4, profundidade=2, giro=0, inclinacao=0),
-             Peca(forma="esfera", cor="#f1c40f", x=0, z=0, y=3.9, largura=0.4, altura=0.4, profundidade=0.4, giro=0, inclinacao=0)]
-    k, l = random.choice(livres)
-    decisao = Decisao(
-        pensamento="(modo ensaio) Estou só testando as minhas pernas e as minhas mãos!",
-        objetivo=mem["objetivo"],
-        passos=[Passo(ir_para=Celula(i=i, j=j), fala="Vamos ver o que tem ali!", rosto="encantado", gesto=None, construir=None),
-                Passo(ir_para=None, fala="Uma torrezinha de teste!", rosto="gargalhada", gesto="joinha",
-                      construir=Construcao(nome="torrezinha de teste", onde=Celula(i=k, j=l), pecas=torre))],
-        diario="Treinei andar e construir no modo ensaio.",
-    )
-    return decisao, 0.0
+    """Modo ensaio: um roteiro que cria uma vara, um suporte, um barco e vai pescar (custo zero)."""
+    grade = ler_mapa(situacao.get("mapa", ""))
+    livres = [c for c, l in grade.items() if l == "."]
+    eu = (situacao.get("bjarki", {}).get("i", 0), situacao.get("bjarki", {}).get("j", 0))
+    e = ensaio
+    e["passo"] += 1
+    k = e["passo"]
+    passos, pensamento = [], ""
+
+    if k == 1:
+        e["suporte"] = mais_perto(livres, (1, 1))
+        e["caixa"] = mais_perto([c for c in livres if c != e["suporte"] and abs(c[0] - e["suporte"][0]) + abs(c[1] - e["suporte"][1]) >= 2], e["suporte"])
+        pensamento = "(ensaio) Um pescador precisa de um lugar para guardar as varas e os peixes!"
+        passos = [PASSO("Primeiro, um suporte de varas!", "encantado", criar=suporte_de_varas(e["suporte"])),
+                  PASSO("E uma caixa para os peixes!", "gargalhada", "joinha", criar=caixa_de_peixes(e["caixa"]))]
+    elif k == 2:
+        pensamento = "(ensaio) Agora a vara. Vou guardar ela no suporte, bem arrumadinho."
+        passos = [PASSO("Uma vara de pesca caprichada!", "encantado", criar=vara_de_pesca()),
+                  PASSO("No gancho 1 ela fica linda.", "sorriso", acao=ACAO("colocar", "suporte de varas", "gancho 1"))]
+    elif k == 3:
+        beira = [c for c in livres if any(grade.get((c[0] + a, c[1] + b)) in (",", ":") for a in (-1, 0, 1) for b in (-1, 0, 1))]
+        e["barco"] = mais_perto(beira, e["suporte"] or (0, 0))
+        pensamento = "(ensaio) Sem barco não tem pescaria. Vou fazer um pertinho da praia."
+        passos = [PASSO("Um barquinho com casco de verdade!", "gargalhada", criar=barquinho(e["barco"]))]
+    elif k == 4:
+        mar = [c for c, l in grade.items() if l == "~"]
+        b = e["barco"]
+        e["mar"] = mais_perto([c for c in mar if abs(c[0] - b[0]) + abs(c[1] - b[1]) >= 3], b)
+        areia = [c for c, l in grade.items() if l == ":"]
+        e["areia"] = mais_perto(areia, b)
+        pensamento = "(ensaio) Pego a vara no suporte, entro no barco e vou para o mar!"
+        passos = [PASSO("Vem comigo, vara!", "sorriso", acao=ACAO("pegar", "vara de pesca")),
+                  PASSO("Banco do capitão!", "gargalhada", acao=ACAO("entrar", "barquinho", "banco")),
+                  PASSO("Ao mar!", "encantado", "comemorar", acao=ACAO("mover", destino=e["mar"]))]
+    elif k == 5:
+        pensamento = "(ensaio) Hora de lançar a linha. Tomara que eles estejam com fome."
+        passos = [PASSO("Lá vai!", "piscadinha", acao=ACAO("usar", "vara de pesca", uso=Uso(
+                      movimento="lancar", tentativa="pescar um peixe", dificil=False,
+                      se_der_certo="Fisguei um peixe azul!", se_der_errado="Só pesquei uma alga...",
+                      novo_estado="", ganha=peixe("peixe azul", "#4fa3d1")))),
+                  PASSO("Mais um, e esse é difícil...", "surpreso", acao=ACAO("usar", "vara de pesca", uso=Uso(
+                      movimento="puxar", tentativa="pescar o peixe dourado", dificil=True,
+                      se_der_certo="O PEIXE DOURADO! HAHAHA!", se_der_errado="Ele escapou! Fica pra próxima!",
+                      novo_estado="", ganha=peixe("peixe dourado", "#f1c40f"))))]
+    elif k == 6:
+        pensamento = "(ensaio) Volta pra praia, guardo a vara no suporte e o peixe na caixa."
+        passos = [PASSO("Voltando pra praia!", "sorriso", acao=ACAO("mover", destino=e["areia"])),
+                  PASSO("Terra firme!", "gargalhada", acao=ACAO("sair")),
+                  PASSO("Vara no lugar dela.", "sorriso", acao=ACAO("colocar", "suporte de varas", "gancho 1")),
+                  PASSO("Agora o peixe...", "encantado", acao=ACAO("pegar", "peixe azul")),
+                  PASSO("Pra caixa!", "gargalhada", "joinha", acao=ACAO("colocar", "caixa de peixes"))]
+    else:
+        alvo = random.choice(livres) if livres else eu
+        pensamento = "(ensaio) O roteiro acabou. Agora só passeio pela ilha."
+        passos = [PASSO(random.choice(["Que dia de pesca!", "Essa ilha é minha!", "Amanhã tem mais!"]),
+                        "encantado", ir=alvo)]
+
+    decisao = Decisao(pensamento=pensamento, objetivo="Virar o melhor pescador da ilha (ensaio).", passos=passos,
+                      diario=f"Ensaio, parte {k}: {pensamento.replace('(ensaio) ', '')}", resumo_da_memoria=None)
+    return decisao, 0.0, 0
 
 
 # ---------------------------------------------------------------------
@@ -236,6 +514,10 @@ class Servidor(SimpleHTTPRequestHandler):
 
     def log_message(self, *args):          # deixa o terminal limpinho (só mostramos o que importa)
         pass
+
+    def end_headers(self):                 # sempre a versão nova dos arquivos (sem cache velho do navegador)
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
 
     def responder(self, codigo, dados):
         corpo = json.dumps(dados, ensure_ascii=False).encode("utf-8")
@@ -274,7 +556,7 @@ class Servidor(SimpleHTTPRequestHandler):
             pensamentos_feitos += 1
             print(f"[{datetime.now():%H:%M:%S}] Pensamento {pensamentos_feitos}/{LIMITE_PENSAMENTOS}...")
             try:
-                decisao, custo = (pensar_de_mentirinha if ENSAIO else pensar_com_claude)(situacao, mem)
+                decisao, custo, n_antigas = (pensar_de_mentirinha if ENSAIO else pensar_com_claude)(situacao, mem)
             except anthropic.AuthenticationError:
                 return self.responder(401, {"erro": "Chave da API inválida. Confira o arquivo .env."})
             except anthropic.RateLimitError:
@@ -286,25 +568,49 @@ class Servidor(SimpleHTTPRequestHandler):
                 return self.responder(502, {"erro": f"Erro da API ({e.status_code}): {e.message}"})
             except RuntimeError as e:
                 return self.responder(502, {"erro": str(e)})
+            except Exception as e:          # qualquer outro problema: avisa a ilha em vez de deixar ela esperando
+                print("  ERRO INESPERADO:", repr(e))
+                return self.responder(500, {"erro": f"Erro no cérebro: {e!r}"})
 
             with trava:                     # guarda na memória o que ele decidiu
                 mem = carregar_memoria()
                 mem["objetivo"] = decisao.objetivo
-                mem["diario"].append({"quando": datetime.now().strftime("%d/%m %H:%M"), "texto": decisao.diario})
-                mem["diario"] = mem["diario"][-60:]
+                if n_antigas and decisao.resumo_da_memoria:      # memória cheia: troca as anotações velhas pelo resumo
+                    mem["resumo"] = decisao.resumo_da_memoria[:1500]
+                    mem["diario"] = mem["diario"][n_antigas:]
+                    print("  (memória resumida: o diário antigo virou um resumo)")
+                mem["diario"].append({"quando": agora(), "texto": decisao.diario})
+                mem["diario"] = mem["diario"][-80:]
                 salvar_memoria(mem)
             print("  Bjarki pensou:", decisao.pensamento)
             return self.responder(200, {"decisao": decisao.model_dump(), "custo": custo,
                                         "restantes": LIMITE_PENSAMENTOS - pensamentos_feitos,
                                         "gasto": custo_total, "limite_dolares": LIMITE_DOLARES})
 
-        if self.path == "/api/construido":   # a ilha avisa: "terminei de construir isto aqui"
-            obra = self.ler_json()
+        if self.path == "/api/criado":       # a ilha avisa: "este objeto novo existe agora"
+            obj = self.ler_json()
             with trava:
                 mem = carregar_memoria()
-                mem["obras"].append(obra)
+                mem["objetos"][obj["nome"]] = obj
                 salvar_memoria(mem)
-            print(f"  Construiu: {obra.get('nome')} em ({obra['onde']['i']}, {obra['onde']['j']})")
+            print(f"  Criou: {obj.get('nome')} ({obj.get('tipo')}, {len(obj.get('pecas', []))} peças)")
+            return self.responder(200, {"ok": True})
+
+        if self.path == "/api/mundo":        # a ilha avisa: "agora cada coisa está neste lugar"
+            mundo = self.ler_json()
+            with trava:
+                mem = carregar_memoria()
+                mem["mundo"] = mundo
+                salvar_memoria(mem)
+            return self.responder(200, {"ok": True})
+
+        if self.path == "/api/lembrar":      # algo importante aconteceu (ex. pescou um peixe): vai para o diário
+            texto = str(self.ler_json().get("texto", ""))[:300]
+            with trava:
+                mem = carregar_memoria()
+                mem["diario"].append({"quando": agora(), "texto": "(mundo) " + texto})
+                salvar_memoria(mem)
+            print("  Aconteceu:", texto)
             return self.responder(200, {"ok": True})
 
         self.responder(404, {"erro": "endereço desconhecido"})
@@ -315,16 +621,20 @@ if __name__ == "__main__":
         print("Não achei a ANTHROPIC_API_KEY no arquivo .env (na pasta do projeto).")
         print("Crie o .env (veja o .env.example) ou rode em modo ensaio:  python cerebro\\servidor.py --ensaio")
         sys.exit(1)
+    if ENSAIO and ARQUIVO_MEMORIA.exists():
+        ARQUIVO_MEMORIA.unlink()            # o ensaio sempre começa do zero (a memória de verdade não é tocada)
     endereco = f"http://localhost:{PORTA}"
     print("=" * 60)
     print(f" Cérebro do Bjarki ligado em {endereco}")
     print(f" Modo: {'ENSAIO (não gasta créditos)' if ENSAIO else f'{MODELO}, esforço {ESFORCO}'}")
+    print(f" Memória: cerebro/{ARQUIVO_MEMORIA.name}")
     print(f" Limite desta execução: {LIMITE_PENSAMENTOS} pensamentos ou US$ {LIMITE_DOLARES:.2f}, o que vier primeiro")
     print(" Para desligar: aperte Ctrl+C aqui no terminal")
     print("=" * 60)
     servidor = ThreadingHTTPServer(("127.0.0.1", PORTA), Servidor)
-    threading.Timer(1.0, lambda: webbrowser.open(endereco)).start()
+    if "--sem-navegador" not in sys.argv:
+        threading.Timer(1.0, lambda: webbrowser.open(endereco)).start()
     try:
         servidor.serve_forever()
     except KeyboardInterrupt:
-        print("\nTchau! A memória ficou salva em cerebro/memoria.json")
+        print(f"\nTchau! A memória ficou salva em cerebro/{ARQUIVO_MEMORIA.name}")

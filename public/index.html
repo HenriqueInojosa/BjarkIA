@@ -378,7 +378,7 @@ MUNDO.acharCaminho = acharCaminho;
 //  - SORTEIO: quando a página é aberta direto (dois cliques), ele passeia ao acaso, como antes.
 //  - CLAUDE: quando a página é aberta pelo servidor (python cerebro\servidor.py), ele pergunta
 //    ao servidor "o que eu faço agora?". O servidor manda o mapa + a memória para o Claude, que
-//    responde com um plano de 1 a 5 passos (andar, falar, fazer cara, gesto, construir).
+//    responde com um plano de 1 a 5 passos (andar, falar, fazer cara, gesto, criar objetos e agir com eles).
 const FALAS = ['Que ilha linda!', 'HAHAHA! Areia nos pés!', 'Aqui vai ficar minha casa!', 'Vou construir um barco!',
   'ÔÔÔÔ! Que dia bonito!', 'Um dia isso aqui vira uma vila!', 'Ali dá uma bela taverna!', 'Escuta só esse mar!'];
 const sortear = lista => lista[Math.floor(Math.random() * lista.length)];
@@ -408,18 +408,21 @@ function ligarIA(sim) {
 }
 
 // O mapa em texto que o Claude "enxerga" (uma letra por quadradinho)
-function simbolo(i, j, bi, bk) {
+function simbolo(i, j, bi, bk, veiculos) {
   if (i === bi && j === bk) return '@';
   const k = i + ',' + j;
+  if (veiculos.has(k)) return 'V';
   if (MUNDO.grade.has(k)) { const v = MUNDO.grade.get(k); return !v ? '.' : v.tipo === 'obra' ? '#' : v.tipo === 'arbusto' ? 'b' : 'A'; }
   const t = tipoDoChao(i * CELULA, j * CELULA);
   return t === 'grama' ? ',' : t === 'areia' ? ':' : '~';
 }
 function mapaDaIlha(bi, bk) {
-  const linhas = ['       i: -12 ... 12 (oeste -> leste)'];
+  const linhas = ['       i: -12 ... 12 (oeste -> leste)'], veiculos = new Set();
+  for (const o of OBJS.values()) if ((o.tipo === 'barco' || o.tipo === 'veiculo_terra') && !o.pai)
+    veiculos.add(MUNDO.celulaEm(o.grupo.position.x, o.grupo.position.z).join(','));
   for (let j = -12; j <= 12; j++) {
     let s = '';
-    for (let i = -12; i <= 12; i++) s += simbolo(i, j, bi, bk) + ' ';
+    for (let i = -12; i <= 12; i++) s += simbolo(i, j, bi, bk, veiculos) + ' ';
     linhas.push(('j=' + j).padStart(5) + ': ' + s.trimEnd());
   }
   return linhas.join('\n');
@@ -433,7 +436,9 @@ async function pensar() {
   const eventos = IA.eventos.splice(0);
   try {
     const r = await fetch('/api/pensar', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bjarki: { i: bi, j: bk }, mapa: mapaDaIlha(bi, bk), eventos,
+      body: JSON.stringify({ bjarki: { i: bi, j: bk, chao: ondeFica(bjarki.position.x, bjarki.position.z),
+          na_mao: EU.naMao ? '"' + EU.naMao + '"' : null, dentro_de: EU.dentro ? '"' + EU.dentro.nome + '" (' + EU.dentro.lugar + ')' : null },
+        mapa: mapaDaIlha(bi, bk), eventos, objetos: descreverObjetos(),
         livres: [...MUNDO.grade.keys()].filter(k => MUNDO.grade.get(k) === null).map(k => k.split(',').map(Number)) }) });
     const dados = await r.json();
     if (!r.ok) throw new Error(dados.erro || 'Erro ' + r.status);
@@ -456,83 +461,567 @@ async function pensar() {
   ESTADO.fimParado = tempo + 0.5;
 }
 
-// Executa UM passo do plano que o Claude mandou
+// Executa UM passo do plano que o Claude mandou.
+// Se o passo tiver mais de uma coisa (ex.: criar E colocar), a segunda vira um passo novo logo em seguida.
 function executarPasso(p) {
   if (p.rosto) bj.rosto = p.rosto;
   if (p.fala) falar(p.fala);
-  let andando = false;
-  if (p.construir) andando = irConstruir(p.construir);
-  else if (p.ir_para) {
-    andando = MUNDO.irPara(p.ir_para.i, p.ir_para.j);
-    if (!andando) lembrar('Você tentou ir até (' + p.ir_para.i + ', ' + p.ir_para.j + '), mas não tinha caminho até lá.');
+  const depois = [];
+  let resultado = 'feito';
+  if (p.criar) {
+    resultado = criar(p.criar);
+    if (p.acao) depois.push({ acao: p.acao });
+  } else if (p.ir_para && p.acao) {
+    resultado = andarAte(p.ir_para);
+    depois.push({ acao: p.acao });
+  } else if (p.acao) resultado = executarAcao(p.acao);
+  else if (p.ir_para) resultado = andarAte(p.ir_para);
+  if (p.gesto) {
+    if (depois.length) depois[depois.length - 1].gesto = p.gesto;
+    else if (resultado === 'andando') { const antes = ESTADO.aoChegar; ESTADO.aoChegar = () => { if (antes) antes(); fazer(p.gesto, 2.2); }; }
+    else fazer(p.gesto, 2.2);
   }
-  if (p.gesto) { if (andando) ESTADO.aoChegar = ESTADO.aoChegar || (() => fazer(p.gesto, 2.2)); else fazer(p.gesto, 2.2); }
-  if (!andando) ESTADO.fimParado = tempo + (p.fala ? 2.8 : 1.2);
+  IA.fila.unshift(...depois);
+  if (resultado !== 'andando') esperar(p.fala ? 2.8 : 1.2);
+}
+function andarAte(c) {
+  if (EU.dentro) return falhou('Você tentou andar até (' + c.i + ', ' + c.j + '), mas está dentro de "' + EU.dentro.nome + '". Saia primeiro.');
+  if (MUNDO.irPara(c.i, c.j)) return 'andando';
+  return falhou('Você tentou ir até (' + c.i + ', ' + c.j + '), mas não tinha caminho até lá.');
 }
 
 // =====================================================================
-// 8b. CONSTRUIR com peças básicas (bloco, cilindro, cone, esfera)
+// 8b. OBJETOS: o Bjarki inventa coisas com peças e depois usa, guarda, carrega e entra nelas
 // =====================================================================
-const OBRAS = new THREE.Group();
-scene.add(OBRAS);
-const GEO = { bloco: new THREE.BoxGeometry(1, 1, 1), cilindro: new THREE.CylinderGeometry(0.5, 0.5, 1, 18),
-  cone: new THREE.ConeGeometry(0.5, 1, 18), esfera: new THREE.SphereGeometry(0.5, 18, 14) };
-const MATS = new Map();                                          // um material por cor (reaproveita)
-const matDaCor = cor => {
-  const c = /^#[0-9a-f]{6}$/i.test(cor) ? cor.toLowerCase() : '#8b5a2b';
-  if (!MATS.has(c)) MATS.set(c, mat(c));
-  return MATS.get(c);
-};
+// Nada aqui sabe o que é "vara" ou "barco". Existem só:
+//  - PEÇAS: formas simples (bloco, cilindro, cone, piramide, esfera, capsula) e especiais
+//    (torus = anel, torno = perfil girado, extrusao = contorno 2D com espessura, tubo = cano por pontos).
+//  - OBJETOS: um grupo de peças com nome, tipo (fixo, carregavel, veiculo_terra, barco), estado e LUGARES
+//    (pontos onde dá para guardar uma coisa, sentar ou ficar em pé).
+//  - VERBOS: pegar, colocar, largar, entrar, sair, mover e usar. O Claude combina do jeito dele.
+const OBJETOS_3D = new THREE.Group();
+scene.add(OBJETOS_3D);
+const OBJS = new Map();                                          // nome -> objeto
+const EU = { naMao: null, dentro: null };                        // o que o Bjarki segura / onde ele está sentado
+const TIPOS = ['fixo', 'carregavel', 'veiculo_terra', 'barco'];
+const MOVIMENTOS = ['lancar', 'balancar', 'puxar', 'girar', 'bater', 'levantar', 'mexer'];
+const VOCE = '@bjarki';                                          // marca de "o Bjarki está neste lugar"
+const GEO = { bloco: new THREE.BoxGeometry(1, 1, 1), cilindro: new THREE.CylinderGeometry(0.5, 0.5, 1, 20),
+  cone: new THREE.ConeGeometry(0.5, 1, 20), esfera: new THREE.SphereGeometry(0.5, 20, 14),
+  piramide: new THREE.ConeGeometry(Math.SQRT1_2, 1, 4, 1, false, Math.PI / 4) };
 const limitar = (v, a, b, padrao) => Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : padrao;
+const rad = g => limitar(g, -720, 720, 0) * Math.PI / 180;
 const NASCENDO = [];                                             // peças "brotando" com animação
+const AGENDA = [];                                               // coisas para fazer daqui a pouco
+const agendar = (seg, fn) => AGENDA.push({ em: tempo + seg, fn });
+const esperar = seg => { ESTADO.fimParado = Math.max(ESTADO.fimParado, tempo + seg); };
 
+// Um material por combinação de cor + acabamento (reaproveita)
+const MATS = new Map();
+function materialDe(cor, acabamento, duplo) {
+  const c = /^#[0-9a-f]{6}$/i.test(cor) ? cor.toLowerCase() : '#8b5a2b';
+  const a = ['fosco', 'brilhante', 'metal', 'vidro', 'luz'].includes(acabamento) ? acabamento : 'fosco';
+  const chave = c + a + (duplo ? 2 : 1), lado = duplo ? THREE.DoubleSide : THREE.FrontSide;
+  if (!MATS.has(chave)) MATS.set(chave,
+    a === 'brilhante' ? new THREE.MeshPhongMaterial({ color: c, shininess: 80, specular: 0x555555, side: lado }) :
+    a === 'metal' ? new THREE.MeshPhongMaterial({ color: c, shininess: 150, specular: 0xffffff, side: lado }) :
+    a === 'vidro' ? mat(c, { transparent: true, opacity: 0.45, depthWrite: false, side: lado }) :
+    a === 'luz' ? new THREE.MeshBasicMaterial({ color: c, side: lado }) :
+    mat(c, { side: lado }));
+  return MATS.get(chave);
+}
+
+// Uma peça vira um "pivô" (grupo) posicionado no CENTRO dela; a malha fica dentro (assim gira em volta do centro)
 function criarPeca(p) {
-  const m = sombra(new THREE.Mesh(GEO[p.forma] || GEO.bloco, matDaCor(p.cor)));
-  const w = limitar(p.largura, 0.05, 6, 1), h = limitar(p.altura, 0.05, 10, 1), d = limitar(p.profundidade, 0.05, 6, 1);
-  m.scale.set(w, h, d);
-  m.rotation.set(limitar(p.inclinacao, -180, 180, 0) * Math.PI / 180, limitar(p.giro, -360, 360, 0) * Math.PI / 180, 0, 'YXZ');
-  m.position.set(limitar(p.x, -2.5, 2.5, 0), limitar(p.y, 0, 12, 0) + h / 2, limitar(p.z, -2.5, 2.5, 0));
-  return m;
+  const w = limitar(p.largura, 0.02, 8, 1), h = limitar(p.altura, 0.02, 12, 1), d = limitar(p.profundidade, 0.01, 8, 1);
+  const pts = (Array.isArray(p.pontos) ? p.pontos : []).slice(0, 48)
+    .map(q => V(limitar(q.x, -8, 8, 0), limitar(q.y, -12, 12, 0), limitar(q.z, -8, 8, 0)));
+  let geo = null, duplo = false;
+  if (p.forma === 'capsula') {                                    // pílula: o raio vem da largura/profundidade
+    const r = Math.max(0.01, Math.min(w, d) / 2);
+    geo = new THREE.CapsuleGeometry(r, Math.max(0.001, h - 2 * r), 6, 16);
+    geo.scale(w / (2 * r), h < 2 * r ? h / (2 * r) : 1, d / (2 * r));
+  } else if (p.forma === 'torus') {                               // anel em pé, de frente para +z
+    const t = Math.min(d, w * 0.45);
+    geo = new THREE.TorusGeometry(Math.max(0.01, (w - t) / 2), Math.max(0.005, t / 2), 12, 36);
+  } else if (p.forma === 'torno' && pts.length >= 2) {            // perfil (raio, altura) girado em volta do eixo y
+    geo = new THREE.LatheGeometry(pts.map(q => new THREE.Vector2(Math.max(0, q.x), q.y)), 28);
+    duplo = true;
+  } else if (p.forma === 'extrusao' && pts.length >= 3) {         // contorno 2D (x, y) com espessura em z
+    const bisel = Math.min(0.03, d / 4);
+    geo = new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(q => new THREE.Vector2(q.x, q.y))),
+      { depth: d, bevelEnabled: true, bevelThickness: bisel, bevelSize: bisel, bevelSegments: 2, curveSegments: 10 });
+    geo.translate(0, 0, -d / 2);
+  } else if (p.forma === 'tubo' && pts.length >= 2) {             // cano redondo passando pelos pontos
+    geo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), Math.min(120, pts.length * 12), Math.max(0.005, w / 2), 8, false);
+    duplo = true;
+  }
+  const esticar = !geo;                                           // formas simples: o tamanho estica a forma
+  const malha = sombra(new THREE.Mesh(geo || GEO[p.forma] || GEO.bloco, materialDe(p.cor, p.acabamento, duplo)));
+  if (esticar) malha.scale.set(w, h, d);
+  if (p.acabamento === 'luz' || p.acabamento === 'vidro') malha.castShadow = false;
+  const pivo = new THREE.Group();
+  pivo.add(malha);
+  pivo.position.set(limitar(p.x, -4, 4, 0), limitar(p.y, -3, 12, 0), limitar(p.z, -4, 4, 0));
+  pivo.rotation.set(rad(p.inclinacao), rad(p.giro), rad(p.rolagem), 'YXZ');
+  pivo.userData = { anima: p.anima || 'nada', estado: p.so_no_estado || '', fase: Math.random() * 6, malha,
+    y0: pivo.position.y };
+  return pivo;
 }
-function construir(c, i, j, instantaneo) {
-  if (!MUNDO.livre(i, j)) return false;
-  const g = new THREE.Group(), pecas = (c.pecas || []).slice(0, 40);
-  g.position.copy(MUNDO.centroDa(i, j));
-  pecas.forEach((p, k) => {
-    const m = criarPeca(p);
-    g.add(m);
-    if (!instantaneo) { NASCENDO.push({ m, em: tempo + 0.3 * k, escala: m.scale.clone() }); m.visible = false; }
-  });
-  OBRAS.add(g);
-  MUNDO.grade.set(i + ',' + j, { tipo: 'obra', nome: c.nome, objeto: g });
-  if (instantaneo) return true;
-  bjarki.rotation.y = Math.atan2(g.position.x - bjarki.position.x, g.position.z - bjarki.position.z);   // olha para a obra
-  status.textContent = 'Construindo: ' + c.nome;
-  ESTADO.fimParado = tempo + 0.3 * pecas.length + 1.5;
-  setTimeout(() => fazer('joinha', 2), (0.3 * pecas.length + 0.2) * 1000);
-  lembrar('Você terminou de construir "' + c.nome + '" em (' + i + ', ' + j + ').');
-  fetch('/api/construido', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ nome: c.nome, onde: { i, j }, pecas }) }).catch(() => {});
-  return true;
+
+// Monta o 3D de um objeto e registra (ainda sem colocar no mundo)
+function montarObjeto(def) {
+  const g = new THREE.Group(), pivos = (def.pecas || []).slice(0, 40).map(criarPeca);
+  pivos.forEach(p => g.add(p));
+  const pg = def.pega || {};
+  const o = { nome: def.nome, def, grupo: g, pivos, tipo: TIPOS.includes(def.tipo) ? def.tipo : 'fixo',
+    lugares: (def.lugares || []).slice(0, 12).map(l => ({ nome: String(l.nome || 'lugar').slice(0, 30),
+      tipo: ['guardar', 'sentar', 'ficar_em_pe'].includes(l.tipo) ? l.tipo : 'guardar',
+      pos: V(limitar(l.x, -4, 4, 0), limitar(l.y, -2, 10, 0), limitar(l.z, -4, 4, 0)), ocupante: null })),
+    pega: V(limitar(pg.x, -4, 4, 0), limitar(pg.y, -4, 8, 0), limitar(pg.z, -4, 4, 0)),
+    estado: String(def.estado || '').slice(0, 40), celula: null, pai: null, lugarNoPai: null, naMao: false };
+  g.userData.objeto = o;
+  OBJS.set(o.nome, o);
+  mostrarEstado(o);
+  return o;
 }
-function irConstruir(c) {
-  let { i, j } = c.onde;
-  if (!MUNDO.livre(i, j)) {                                      // lugar ocupado: usa o livre mais perto
+const mostrarEstado = o => { for (const p of o.pivos) p.visible = !p.userData.estado || p.userData.estado === o.estado; };
+function nomeUnico(nome) {
+  const base = String(nome || 'coisa').trim().slice(0, 40) || 'coisa';
+  let n = base, k = 2;
+  while (OBJS.has(n)) n = base + ' ' + k++;
+  return n;
+}
+function acharObjeto(nome) {                                      // pelo nome exato, ou parecido
+  const n = String(nome || '').trim().toLowerCase();
+  if (!n) return null;
+  if (OBJS.has(nome)) return OBJS.get(nome);
+  const todos = [...OBJS.values()];
+  return todos.find(o => o.nome.toLowerCase() === n) || todos.find(o => o.nome.toLowerCase().includes(n)) ||
+    todos.find(o => n.includes(o.nome.toLowerCase())) || null;
+}
+const posMundo = o => o.grupo.getWorldPosition(V());
+const chaoEm = (x, z, tipo) => tipo === 'barco' ? Math.max(alturaEm(x, z), NIVEL_MAR) : alturaEm(x, z);
+const ondeFica = (x, z) => ({ agua: 'no mar', areia: 'na areia', grama: 'na grama' })[tipoDoChao(x, z)];
+
+// ----- onde um objeto está: no chão, num quadradinho, num lugar de outro objeto ou na mão -----
+function soltarDeTudo(o) {
+  if (o.pai) {
+    const host = OBJS.get(o.pai), l = host && host.lugares.find(l => l.nome === o.lugarNoPai);
+    if (l && l.ocupante === o.nome) l.ocupante = null;
+    o.pai = o.lugarNoPai = null;
+  }
+  if (o.celula) { MUNDO.grade.set(o.celula.join(','), null); o.celula = null; }
+  if (o.naMao) { bj.segurar(null); o.naMao = false; EU.naMao = null; }
+}
+function porNoChao(o, x, z, giro = 0) {
+  soltarDeTudo(o);
+  OBJETOS_3D.add(o.grupo);
+  o.grupo.position.set(x, chaoEm(x, z, o.tipo), z);
+  o.grupo.rotation.set(0, giro, 0);
+}
+function porNaCelula(o, i, j) {
+  const c = MUNDO.centroDa(i, j);
+  porNoChao(o, c.x, c.z, o.grupo.rotation.y);
+  MUNDO.grade.set(i + ',' + j, { tipo: 'obra', nome: o.nome, objeto: o.grupo });
+  o.celula = [i, j];
+}
+function porNoLugar(o, host, l) {
+  soltarDeTudo(o);
+  host.grupo.add(o.grupo);
+  if (l) { o.grupo.position.copy(l.pos); l.ocupante = o.nome; }
+  else o.grupo.position.set((Math.random() - 0.5) * 0.8, 0.2, (Math.random() - 0.5) * 1.6);   // solto lá dentro
+  o.grupo.rotation.set(0, 0, 0);
+  o.pai = host.nome; o.lugarNoPai = l ? l.nome : null;
+}
+function porNaMao(o) {
+  soltarDeTudo(o);
+  bj.segurar(o.grupo, o.pega);
+  o.naMao = true; EU.naMao = o.nome;
+}
+const guardarLivre = host => host.lugares.find(l => l.tipo === 'guardar' && !l.ocupante);
+function porPertoDeMim(o) {                                       // aos pés (ou dentro do veículo em que ele está)
+  if (EU.dentro) { const host = OBJS.get(EU.dentro.nome); return porNoLugar(o, host, guardarLivre(host)); }
+  const x = bjarki.position.x + Math.sin(bjarki.rotation.y) * 1.3, z = bjarki.position.z + Math.cos(bjarki.rotation.y) * 1.3;
+  porNoChao(o, x, z, bjarki.rotation.y);
+}
+function descreverLugar(o) {
+  if (o.naMao) return 'na sua mão';
+  if (o.pai) return 'em "' + o.pai + '"' + (o.lugarNoPai ? ' (' + o.lugarNoPai + ')' : '');
+  const p = o.grupo.position, [i, j] = MUNDO.celulaEm(p.x, p.z);
+  return 'em (' + i + ', ' + j + ') ' + ondeFica(p.x, p.z);
+}
+
+// ----- o que o Claude "enxerga" dos objetos (sem as peças: economiza tokens) -----
+function descreverObjetos() {
+  return [...OBJS.values()].map(o => {
+    const lug = o.lugares.length ? ' | lugares: ' + o.lugares.map(l => l.nome + ' (' + l.tipo +
+      (l.ocupante ? ': ' + (l.ocupante === VOCE ? 'você' : '"' + l.ocupante + '"') : ', vazio') + ')').join(', ') : '';
+    return '- "' + o.nome + '" [' + o.tipo + '] ' + descreverLugar(o) + ': ' + String(o.def.para_que_serve || '').slice(0, 120) +
+      (o.estado ? ' | estado: ' + o.estado : '') + lug;
+  }).join('\n');
+}
+function ondeEstou() {
+  return ondeFica(bjarki.position.x, bjarki.position.z) + (EU.dentro ? ', dentro de "' + EU.dentro.nome + '"' : '');
+}
+
+// ----- salvar no servidor -----
+function salvarMundo() {
+  if (!IA.disponivel) return;
+  const objetos = {};
+  for (const [n, o] of OBJS) {
+    const s = { estado: o.estado };
+    if (o.naMao) s.onde = 'mao';
+    else if (o.pai) Object.assign(s, { onde: 'em', pai: o.pai, lugar: o.lugarNoPai, x: o.grupo.position.x, y: o.grupo.position.y, z: o.grupo.position.z });
+    else Object.assign(s, { onde: 'chao', x: o.grupo.position.x, z: o.grupo.position.z, giro: o.grupo.rotation.y, celula: o.celula });
+    objetos[n] = s;
+  }
+  const dados = { objetos, bjarki: { x: bjarki.position.x, z: bjarki.position.z, giro: bjarki.rotation.y, dentro: EU.dentro } };
+  fetch('/api/mundo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(dados) }).catch(() => {});
+}
+function avisarCriado(o) {
+  if (!IA.disponivel || o.legado) return;
+  fetch('/api/criado', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...o.def, nome: o.nome }) }).catch(() => {});
+}
+function lembrarEGuardar(texto) {                                 // vai para o próximo pensamento E para o diário
+  lembrar(texto);
+  if (IA.disponivel) fetch('/api/lembrar', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ texto }) }).catch(() => {});
+}
+function falhou(texto) { lembrar(texto); bj.rosto = 'semgraca'; esperar(1.5); return 'falhou'; }
+
+function animarNascimento(o, intervalo) {
+  o.pivos.forEach((pv, k) => { pv.scale.setScalar(0.001); NASCENDO.push({ m: pv, em: tempo + intervalo * k }); });
+  return intervalo * o.pivos.length + 0.4;
+}
+function olharPara(p) {
+  if (!EU.dentro) bjarki.rotation.y = Math.atan2(p.x - bjarki.position.x, p.z - bjarki.position.z);
+}
+
+// Vai até perto do objeto e, ao chegar, faz "fn". Devolve 'andando', 'feito' ou 'falhou'.
+function irAte(o, motivo, fn) {
+  const p = posMundo(o);
+  if (Math.hypot(p.x - bjarki.position.x, p.z - bjarki.position.z) < (EU.dentro ? 4.5 : 3.2)) { olharPara(p); fn(); return 'feito'; }
+  if (EU.dentro) return falhou('"' + o.nome + '" está longe e você está dentro de "' + EU.dentro.nome + '". Saia ou leve o veículo até perto.');
+  let raiz = o;
+  while (raiz.pai && OBJS.get(raiz.pai)) raiz = OBJS.get(raiz.pai);
+  const chegar = () => { olharPara(posMundo(o)); fn(); };
+  if (raiz.celula) {                                              // objeto num quadradinho: fica num vizinho livre
+    const [i, j] = raiz.celula, viz = [];
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) if ((a || b) && MUNDO.livre(i + a, j + b)) viz.push([i + a, j + b]);
+    viz.sort((u, v) => Math.hypot(u[0] * CELULA - bjarki.position.x, u[1] * CELULA - bjarki.position.z) -
+                       Math.hypot(v[0] * CELULA - bjarki.position.x, v[1] * CELULA - bjarki.position.z));
+    for (const v of viz) {
+      const c = MUNDO.centroDa(...v);
+      if (irPara(c.x, c.z, motivo)) { ESTADO.aoChegar = chegar; return 'andando'; }
+    }
+    return falhou('Você não conseguiu chegar perto de "' + o.nome + '".');
+  }
+  const r = posMundo(raiz), dx = bjarki.position.x - r.x, dz = bjarki.position.z - r.z, d = Math.hypot(dx, dz) || 1;
+  const x = r.x + dx / d * 1.6, z = r.z + dz / d * 1.6;          // fica a 1,6 m do objeto, do lado de onde ele vem
+  if (tipoDoChao(x, z) === 'agua') return falhou('"' + o.nome + '" está no mar: a pé você não alcança.');
+  if (!irPara(x, z, motivo)) return falhou('Você não achou caminho até "' + o.nome + '".');
+  ESTADO.aoChegar = chegar;
+  return 'andando';
+}
+
+// ----- CRIAR -----
+function criar(def) {
+  if (OBJS.size >= 80) return falhou('A ilha já tem objetos demais (80). Use os que você já tem.');
+  if (!def || !Array.isArray(def.pecas) || !def.pecas.length) return falhou('Você tentou criar algo sem nenhuma peça.');
+  const d = { ...def, tipo: TIPOS.includes(def.tipo) ? def.tipo : 'fixo' };
+  if (d.tipo === 'carregavel') { criarAqui(d); return 'feito'; }
+  if (EU.dentro) return falhou('De dentro de "' + EU.dentro.nome + '" você só consegue criar coisas pequenas (carregáveis). Saia primeiro.');
+  let i = Math.round(limitar(d.onde?.i, -12, 12, 0)), j = Math.round(limitar(d.onde?.j, -12, 12, 0));
+  if (!MUNDO.livre(i, j)) {                                       // lugar ocupado: usa o livre mais perto
     const alt = celulaLivreMaisPerto(i * CELULA, j * CELULA);
-    if (!alt) return false;
-    lembrar('O quadradinho (' + i + ', ' + j + ') não estava livre, então "' + c.nome + '" foi para (' + alt[0] + ', ' + alt[1] + ').');
+    if (!alt) return falhou('Não tem mais grama livre para criar "' + d.nome + '".');
+    lembrar('O quadradinho (' + i + ', ' + j + ') não estava livre, então "' + d.nome + '" foi para (' + alt[0] + ', ' + alt[1] + ').');
     [i, j] = alt;
   }
-  const vizinhos = [];                                           // fica do lado da obra, não em cima
+  const vizinhos = [];                                            // fica do lado, não em cima
   for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) if ((a || b) && MUNDO.livre(i + a, j + b)) vizinhos.push([i + a, j + b]);
   vizinhos.sort((p, q) => Math.hypot(p[0] * CELULA - bjarki.position.x, p[1] * CELULA - bjarki.position.z) -
                           Math.hypot(q[0] * CELULA - bjarki.position.x, q[1] * CELULA - bjarki.position.z));
   for (const v of vizinhos) {
-    const centro = MUNDO.centroDa(...v);
-    if (irPara(centro.x, centro.z, 'Indo construir: ' + c.nome)) { ESTADO.aoChegar = () => construir(c, i, j); return true; }
+    const c = MUNDO.centroDa(...v);
+    if (irPara(c.x, c.z, 'Indo criar: ' + d.nome)) { ESTADO.aoChegar = () => erguer(d, i, j); return 'andando'; }
   }
-  lembrar('Você não conseguiu chegar perto de (' + i + ', ' + j + ') para construir "' + c.nome + '".');
-  return false;
+  return falhou('Você não conseguiu chegar perto de (' + i + ', ' + j + ') para criar "' + d.nome + '".');
+}
+function erguer(d, i, j) {
+  if (!MUNDO.livre(i, j)) { const alt = celulaLivreMaisPerto(i * CELULA, j * CELULA); if (!alt) return; [i, j] = alt; }
+  const o = montarObjeto({ ...d, nome: nomeUnico(d.nome), onde: { i, j } });
+  porNaCelula(o, i, j);
+  const dur = animarNascimento(o, 0.3);
+  olharPara(o.grupo.position);
+  status.textContent = 'Criando: ' + o.nome;
+  esperar(dur + 1.2);
+  agendar(dur, () => fazer('joinha', 2));
+  lembrarEGuardar('Você criou "' + o.nome + '" [' + o.tipo + '] em (' + i + ', ' + j + ').');
+  avisarCriado(o);
+  salvarMundo();
+}
+function criarAqui(d) {                                           // objetos pequenos nascem na frente dele
+  const o = montarObjeto({ ...d, nome: nomeUnico(d.nome) });
+  porPertoDeMim(o);
+  const dur = animarNascimento(o, 0.15);
+  status.textContent = 'Criando: ' + o.nome;
+  esperar(dur + 0.8);
+  agendar(dur, () => {
+    let onde = descreverLugar(o);
+    if (!EU.naMao && !o.pai) { porNaMao(o); onde = 'na sua mão'; }
+    lembrarEGuardar('Você criou "' + o.nome + '" [carregavel], que ficou ' + onde + '.');
+    salvarMundo();
+  });
+  avisarCriado(o);
+  return o;
+}
+function ganhar(def) {                                            // objeto que aparece como resultado de "usar"
+  if (!def || !Array.isArray(def.pecas) || !def.pecas.length || OBJS.size >= 80) return null;
+  const d = { ...def, tipo: TIPOS.includes(def.tipo) ? def.tipo : 'carregavel' };
+  const o = montarObjeto({ ...d, nome: nomeUnico(d.nome) });
+  if (o.tipo === 'carregavel') {
+    const host = EU.dentro && OBJS.get(EU.dentro.nome), l = host && guardarLivre(host);
+    if (l) porNoLugar(o, host, l); else if (!EU.naMao) porNaMao(o); else porPertoDeMim(o);
+  } else {
+    const c = celulaLivreMaisPerto(bjarki.position.x, bjarki.position.z);
+    if (c) porNaCelula(o, ...c); else porPertoDeMim(o);
+  }
+  animarNascimento(o, 0.08);
+  avisarCriado(o);
+  return o;
+}
+
+// ----- OS VERBOS -----
+const VERBOS = {
+  pegar(a) {
+    const o = acharObjeto(a.objeto);
+    if (!o) return falhou('Você tentou pegar "' + a.objeto + '", mas não existe nada com esse nome.');
+    if (o.tipo !== 'carregavel') return falhou('"' + o.nome + '" é grande demais para carregar (não é carregável).');
+    if (o.naMao) return falhou('"' + o.nome + '" já está na sua mão.');
+    if (EU.naMao) return falhou('Você tentou pegar "' + o.nome + '", mas sua mão já está com "' + EU.naMao + '". Coloque ou largue antes.');
+    return irAte(o, 'Indo pegar: ' + o.nome, () => {
+      if (EU.naMao) return falhou('Sua mão já estava ocupada com "' + EU.naMao + '".');
+      const de = o.pai ? ' de "' + o.pai + '"' + (o.lugarNoPai ? ' (' + o.lugarNoPai + ')' : '') : '';
+      porNaMao(o);
+      lembrar('Você pegou "' + o.nome + '"' + de + '.');
+      esperar(1);
+      salvarMundo();
+    });
+  },
+  colocar(a) {
+    if (!EU.naMao) return falhou('Você tentou colocar algo em "' + a.objeto + '", mas sua mão estava vazia.');
+    const host = acharObjeto(a.objeto);
+    if (!host) return falhou('Você tentou colocar "' + EU.naMao + '" em "' + a.objeto + '", mas esse objeto não existe.');
+    if (host.nome === EU.naMao) return falhou('Não dá para colocar "' + host.nome + '" dentro dele mesmo!');
+    const nomeL = String(a.lugar || '').trim().toLowerCase();
+    const l = nomeL ? host.lugares.find(l => l.nome.toLowerCase() === nomeL) || host.lugares.find(l => l.nome.toLowerCase().includes(nomeL))
+      : guardarLivre(host);
+    if (!l || l.tipo !== 'guardar') return falhou('"' + host.nome + '" não tem ' + (nomeL ? 'o lugar "' + a.lugar + '" para guardar' : 'lugar livre para guardar') +
+      ' (lugares: ' + (host.lugares.map(l => l.nome + ' = ' + l.tipo + (l.ocupante ? ', ocupado' : '')).join('; ') || 'nenhum') + ').');
+    if (l.ocupante) return falhou('"' + l.nome + '" de "' + host.nome + '" já tem "' + l.ocupante + '".');
+    return irAte(host, 'Indo guardar em: ' + host.nome, () => {
+      const o = OBJS.get(EU.naMao);
+      if (!o || l.ocupante) return falhou('Não deu para guardar em "' + l.nome + '".');
+      porNoLugar(o, host, l);
+      lembrar('Você colocou "' + o.nome + '" em "' + host.nome + '" (' + l.nome + ').');
+      esperar(1);
+      salvarMundo();
+    });
+  },
+  largar() {
+    if (!EU.naMao) return falhou('Você tentou largar algo, mas sua mão estava vazia.');
+    const o = OBJS.get(EU.naMao);
+    porPertoDeMim(o);
+    lembrar('Você largou "' + o.nome + '" ' + descreverLugar(o) + '.');
+    esperar(0.8);
+    salvarMundo();
+    return 'feito';
+  },
+  entrar(a) {
+    const o = acharObjeto(a.objeto);
+    if (!o) return falhou('Você tentou entrar em "' + a.objeto + '", mas não existe nada com esse nome.');
+    if (EU.dentro) return falhou('Você já está dentro de "' + EU.dentro.nome + '". Saia primeiro.');
+    if (o.naMao || o.pai) return falhou('"' + o.nome + '" está guardado ou na sua mão: não dá para entrar nele.');
+    const nomeL = String(a.lugar || '').trim().toLowerCase(), cabe = l => l.tipo !== 'guardar' && !l.ocupante;
+    const l = (nomeL && o.lugares.find(l => cabe(l) && l.nome.toLowerCase().includes(nomeL))) || o.lugares.find(cabe);
+    if (!l) return falhou('"' + o.nome + '" não tem lugar livre para sentar ou ficar em pé.');
+    return irAte(o, 'Indo para: ' + o.nome, () => {
+      if (l.ocupante) return falhou('"' + l.nome + '" ficou ocupado.');
+      l.ocupante = VOCE;
+      EU.dentro = { nome: o.nome, lugar: l.nome };
+      ESTADO.modo = 'parado';
+      lembrar('Você ' + (l.tipo === 'sentar' ? 'sentou em' : 'subiu em') + ' "' + o.nome + '" (' + l.nome + ').');
+      esperar(1.2);
+      salvarMundo();
+    });
+  },
+  sair() {
+    if (!EU.dentro) return falhou('Você tentou sair, mas não estava dentro de nada.');
+    const host = OBJS.get(EU.dentro.nome), p = posMundo(host);
+    let melhor = null;                                            // procura chão firme em volta
+    for (const r of [2.2, 3, 4]) {
+      for (let k = 0; k < 16 && !melhor; k++) {
+        const a = k / 16 * Math.PI * 2, x = p.x + Math.cos(a) * r, z = p.z + Math.sin(a) * r, [ci, cj] = MUNDO.celulaEm(x, z);
+        const ocupado = MUNDO.grade.has(ci + ',' + cj) && MUNDO.grade.get(ci + ',' + cj) !== null;
+        if (tipoDoChao(x, z) !== 'agua' && !ocupado) melhor = [x, z];
+      }
+      if (melhor) break;
+    }
+    if (!melhor) return falhou('Você está no meio do mar! Leve "' + host.nome + '" até a areia (":") antes de sair.');
+    const l = host.lugares.find(l => l.ocupante === VOCE);
+    if (l) l.ocupante = null;
+    EU.dentro = null;
+    bjarki.position.set(melhor[0], alturaEm(...melhor), melhor[1]);
+    lembrar('Você saiu de "' + host.nome + '" e está ' + ondeFica(...melhor) + '.');
+    fazer('comemorar', 1.2);
+    esperar(1.5);
+    salvarMundo();
+    return 'feito';
+  },
+  mover(a) {
+    if (!EU.dentro) return falhou('Para mover você precisa estar dentro de um veículo ou barco.');
+    const v = OBJS.get(EU.dentro.nome);
+    if (v.tipo !== 'barco' && v.tipo !== 'veiculo_terra') return falhou('"' + v.nome + '" é [' + v.tipo + ']: não anda.');
+    if (v.pai) return falhou('"' + v.nome + '" está guardado dentro de outra coisa.');
+    const i = Math.round(limitar(a.destino?.i, -16, 16, NaN)), j = Math.round(limitar(a.destino?.j, -16, 16, NaN));
+    if (!Number.isFinite(i) || !Number.isFinite(j)) return falhou('Você tentou mover sem dizer o destino.');
+    const de = v.grupo.position.clone(), para = V(i * CELULA, 0, j * CELULA), dist = Math.hypot(para.x - de.x, para.z - de.z);
+    const chao = tipoDoChao(para.x, para.z);
+    for (let s = 1; s < dist; s += 1) {                           // confere o caminho em linha reta
+      const x = de.x + (para.x - de.x) * s / dist, z = de.z + (para.z - de.z) * s / dist, t = tipoDoChao(x, z);
+      if (v.tipo === 'barco' && t === 'grama' && s > 8) return falhou('O caminho de "' + v.nome + '" até (' + i + ', ' + j + ') passa por cima da ilha. Vá em pedaços, contornando pelo mar.');
+      const [ci, cj] = MUNDO.celulaEm(x, z), g = MUNDO.grade.get(ci + ',' + cj);
+      if (v.tipo === 'veiculo_terra' && (t === 'agua' || (g && g.nome !== v.nome))) return falhou('Tem algo no caminho de "' + v.nome + '" (água, árvore ou objeto).');
+    }
+    if (v.tipo === 'barco' && chao === 'grama') return falhou('Barco não anda na grama: escolha um destino "~" (mar) ou ":" (areia).');
+    if (v.tipo === 'veiculo_terra' && (chao === 'agua' || (MUNDO.grade.get(i + ',' + j) && MUNDO.grade.get(i + ',' + j).nome !== v.nome)))
+      return falhou('O destino (' + i + ', ' + j + ') não serve para "' + v.nome + '".');
+    if (v.celula) { MUNDO.grade.set(v.celula.join(','), null); v.celula = null; }
+    const dur = Math.max(1.5, dist / 3);
+    VIAGENS.push({ o: v, de, para, i, j, ini: tempo, dur });
+    status.textContent = 'Levando ' + v.nome + ' para (' + i + ', ' + j + ')';
+    esperar(dur + 0.8);
+    return 'feito';
+  },
+  usar(a) {
+    const o = acharObjeto(a.objeto);
+    if (!o) return falhou('Você tentou usar "' + a.objeto + '", mas não existe nada com esse nome.');
+    const u = a.uso || {}, mov = MOVIMENTOS.includes(u.movimento) ? u.movimento : 'mexer';
+    const tentativa = String(u.tentativa || 'fazer alguma coisa').slice(0, 120);
+    const fazerUso = () => {
+      bj.usar(mov, 2.2);
+      esperar(3.4);
+      const onde = ondeEstou();
+      agendar(2.1, () => {
+        const certo = Math.random() < (u.dificil ? 0.4 : 0.85);
+        let extra = '';
+        if (certo) {
+          falar(String(u.se_der_certo || 'Deu certo!').slice(0, 80)); bj.rosto = 'gargalhada';
+          if (u.novo_estado) { o.estado = String(u.novo_estado).slice(0, 40); mostrarEstado(o); extra += ' "' + o.nome + '" agora está: ' + o.estado + '.'; }
+          const novo = ganhar(u.ganha);
+          if (novo) extra += ' Apareceu "' + novo.nome + '", que ficou ' + descreverLugar(novo) + '.';
+          if (u.dificil) fazer('comemorar', 1.8);
+        } else { falar(String(u.se_der_errado || 'Ih, não deu...').slice(0, 80)); bj.rosto = 'semgraca'; }
+        lembrarEGuardar('Você usou "' + o.nome + '" (' + mov + ') ' + onde + ' tentando ' + tentativa + ': ' +
+          (certo ? 'DEU CERTO. ' + (u.se_der_certo || '') : 'NÃO deu certo. ' + (u.se_der_errado || '')) + extra);
+        salvarMundo();
+      });
+    };
+    if (o.naMao || (EU.dentro && EU.dentro.nome === o.nome)) { fazerUso(); return 'feito'; }
+    return irAte(o, 'Indo usar: ' + o.nome, fazerUso);
+  }
+};
+function executarAcao(a) {
+  const f = VERBOS[a && a.verbo];
+  if (!f) return falhou('Você tentou um verbo que não existe: "' + (a && a.verbo) + '".');
+  return f(a);
+}
+
+// ----- viagens de veículos e barcos (com o Bjarki dentro) -----
+const VIAGENS = [];
+function atualizarObjetosQueMexem(dt, t) {
+  for (let k = VIAGENS.length - 1; k >= 0; k--) {
+    const v = VIAGENS[k], f = suave(0, 1, (t - v.ini) / v.dur), g = v.o.grupo;
+    const x = v.de.x + (v.para.x - v.de.x) * f, z = v.de.z + (v.para.z - v.de.z) * f;
+    g.position.set(x, chaoEm(x, z, v.o.tipo), z);
+    let dif = Math.atan2(v.para.x - v.de.x, v.para.z - v.de.z) - g.rotation.y;   // a frente (+z) aponta para onde vai
+    dif = Math.atan2(Math.sin(dif), Math.cos(dif));
+    g.rotation.y += dif * (1 - Math.pow(0.02, dt));
+    if (t >= v.ini + v.dur) {
+      VIAGENS.splice(k, 1);
+      if (v.o.tipo === 'veiculo_terra' && MUNDO.livre(v.i, v.j)) porNaCelula(v.o, v.i, v.j);
+      lembrarEGuardar('Você levou "' + v.o.nome + '" até (' + v.i + ', ' + v.j + '): agora está ' + ondeFica(x, z) + '.');
+      salvarMundo();
+    }
+  }
+  for (const o of OBJS.values()) {                                // barcos boiando
+    if (o.tipo !== 'barco' || o.pai || VIAGENS.some(v => v.o === o)) continue;
+    const p = o.grupo.position;
+    if (tipoDoChao(p.x, p.z) !== 'agua') { o.grupo.rotation.z = 0; continue; }
+    p.y = NIVEL_MAR + Math.sin(t * 1.6 + p.x) * 0.06;
+    o.grupo.rotation.z = Math.sin(t * 1.3 + p.z) * 0.035;
+  }
+  for (const o of OBJS.values()) for (const pv of o.pivos) {      // peças animadas
+    const u = pv.userData, m = u.malha;
+    if (u.anima === 'girar') m.rotation.y += dt * 2.5;
+    else if (u.anima === 'balancar') m.rotation.z = Math.sin(t * 2.2 + u.fase) * 0.25;
+    else if (u.anima === 'pulsar') m.scale.copy(m.userData.escala || (m.userData.escala = m.scale.clone())).multiplyScalar(1 + Math.sin(t * 3 + u.fase) * 0.08);
+    else if (u.anima === 'flutuar') m.position.y = Math.sin(t * 2 + u.fase) * 0.08;
+  }
+}
+const qTmp = new THREE.Quaternion(), eTmp = new THREE.Euler();
+function posicionarMontado() {                                    // o Bjarki vai junto com o objeto em que está
+  const host = OBJS.get(EU.dentro.nome), l = host && host.lugares.find(l => l.nome === EU.dentro.lugar);
+  if (!host || !l) { EU.dentro = null; return; }
+  host.grupo.updateWorldMatrix(true, false);
+  const p = host.grupo.localToWorld(l.pos.clone());
+  bjarki.position.set(p.x, p.y - (l.tipo === 'sentar' ? 0.42 : 0), p.z);
+  bjarki.rotation.y = eTmp.setFromQuaternion(host.grupo.getWorldQuaternion(qTmp), 'YXZ').y;
+}
+
+// ----- ao abrir a página: recria tudo o que o Bjarki já fez -----
+function recriarMundo(mem) {
+  for (const ob of mem.obras || []) {                             // construções da versão antiga (y era a BASE da peça)
+    const pecas = (ob.pecas || []).map(p => ({ ...p, y: (p.y || 0) + (p.altura || 1) / 2 }));
+    const o = montarObjeto({ nome: nomeUnico(ob.nome), para_que_serve: 'uma construção sua', tipo: 'fixo', pecas, lugares: [] });
+    o.legado = true;
+    if (MUNDO.livre(ob.onde.i, ob.onde.j)) porNaCelula(o, ob.onde.i, ob.onde.j); else porNoChao(o, ob.onde.i * CELULA, ob.onde.j * CELULA);
+  }
+  for (const def of Object.values(mem.objetos || {})) if (!OBJS.has(def.nome)) montarObjeto(def);
+  const sit = (mem.mundo && mem.mundo.objetos) || {}, pendentes = [];
+  for (const o of OBJS.values()) {
+    if (o.legado) continue;
+    const s = sit[o.nome];
+    if (s && s.estado !== undefined) { o.estado = s.estado; mostrarEstado(o); }
+    if (s && s.onde === 'chao') {
+      if (s.celula && MUNDO.livre(...s.celula)) { o.grupo.rotation.y = s.giro || 0; porNaCelula(o, ...s.celula); }
+      else porNoChao(o, s.x, s.z, s.giro || 0);
+    } else if (s && (s.onde === 'em' || s.onde === 'mao')) pendentes.push([o, s]);
+    else if (o.def.onde && o.tipo !== 'carregavel' && MUNDO.livre(o.def.onde.i, o.def.onde.j)) porNaCelula(o, o.def.onde.i, o.def.onde.j);
+    else { const c = celulaLivreMaisPerto(0, 0) || [0, 0]; porNoChao(o, c[0] * CELULA + 1, c[1] * CELULA + 1); }
+  }
+  for (let volta = 0; volta < 4; volta++) {                       // coisas guardadas dentro de coisas
+    for (let k = pendentes.length - 1; k >= 0; k--) {
+      const [o, s] = pendentes[k];
+      if (s.onde === 'mao') { if (!EU.naMao) porNaMao(o); else porNoChao(o, 1, 1); pendentes.splice(k, 1); continue; }
+      const host = OBJS.get(s.pai);
+      if (!host || !host.grupo.parent) continue;
+      const l = host.lugares.find(l => l.nome === s.lugar && !l.ocupante);
+      porNoLugar(o, host, l || null);
+      if (!l) o.grupo.position.set(s.x || 0, s.y || 0.2, s.z || 0);
+      pendentes.splice(k, 1);
+    }
+  }
+  for (const [o] of pendentes) porNoChao(o, 2, 2);
+  const b = mem.mundo && mem.mundo.bjarki;
+  if (b && Number.isFinite(b.x)) { bjarki.position.set(b.x, alturaEm(b.x, b.z), b.z); bjarki.rotation.y = b.giro || 0; }
+  if (b && b.dentro) {
+    const host = OBJS.get(b.dentro.nome), l = host && host.lugares.find(l => l.nome === b.dentro.lugar);
+    if (l && !l.ocupante) { l.ocupante = VOCE; EU.dentro = { ...b.dentro }; }
+  }
+  if (!EU.dentro && tipoDoChao(bjarki.position.x, bjarki.position.z) === 'agua') bjarki.position.set(0, alturaEm(0, 0), 0);
 }
 
 // =====================================================================
@@ -593,14 +1082,14 @@ function atualizarCaminhada(dt, t) {   // move e vira o Bjarki; as pernas quem m
   } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto' && IA.ligada) {
     if (IA.fila.length) executarPasso(IA.fila.shift());            // ainda tem passos do plano: faz o próximo
     else if (!IA.pensando && !document.hidden) pensar();          // acabou o plano: pergunta ao Claude (só com a aba visível)
-  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto' && !IA.pensando) {
+  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto' && !IA.pensando && !EU.dentro) {
     const plano = decidirProximaAcao();
     if (MUNDO.irPara(...plano.ir)) {
       bj.rosto = plano.rosto;
       if (plano.fala) falar(plano.fala);
     } else ESTADO.fimParado = t + 0.3;                           // lugar sem caminho: escolhe outro
   }
-  bjarki.position.y = alturaEm(bjarki.position.x, bjarki.position.z);
+  if (!EU.dentro) bjarki.position.y = alturaEm(bjarki.position.x, bjarki.position.z);
 }
 
 // =====================================================================
@@ -643,7 +1132,7 @@ fetch('/api/estado').then(r => { if (!r.ok) throw new Error(); return r.json(); 
   painel.form.hidden = false;
   painel.objetivo.textContent = dados.memoria.objetivo;
   for (const d of dados.memoria.diario.slice(-15)) anotarNoDiario(d.quando, d.texto);
-  for (const o of dados.memoria.obras) construir(o, o.onde.i, o.onde.j, true);
+  recriarMundo(dados.memoria);
   painel.custo.textContent = 'Pensamentos restantes nesta execução: ' + dados.restantes +
     (dados.modelo === 'ensaio' ? '' : ' · limite de gasto: US$ ' + dados.limite_dolares.toFixed(2));
   ligarIA(true);
@@ -664,7 +1153,7 @@ const cam = Bjarki.controleOrbital(canvas, camera, {
 });
 function clicar(ponto) {
   raycaster.setFromCamera(ponto, camera);
-  if (raycaster.intersectObject(bjarki, true).length) { fazer('comemorar', 1.8, 'HAHAHA!'); lembrar('O Henrique clicou em você e te fez rir.'); return; }
+  if (raycaster.intersectObject(bjarki, true).length && !raycaster.intersectObject(bjarki, true)[0].object.parent?.parent?.userData?.objeto) { fazer('comemorar', 1.8, 'HAHAHA!'); lembrar('O Henrique clicou em você e te fez rir.'); return; }
   const naArvore = raycaster.intersectObject(VEGETACAO, true)[0];
   if (naArvore) {
     let o = naArvore.object; while (o && !o.userData.celula) o = o.parent;
@@ -683,6 +1172,7 @@ function clicar(ponto) {
   }
   const hit = raycaster.intersectObject(chao)[0];
   if (!hit) return;
+  if (EU.dentro) { falar('Tô dentro de ' + EU.dentro.nome + '! Daqui eu não saio andando.'); return; }
   if (tipoDoChao(hit.point.x, hit.point.z) === 'agua') { falar('Brrr! Sem barco eu não vou!'); return; }
   if (!irPara(hit.point.x, hit.point.z, 'Indo aonde você clicou!')) { falar('Hmm, não dá pra chegar ali...'); return; }
   lembrar('O Henrique clicou e te mandou ir até (' + MUNDO.celulaEm(hit.point.x, hit.point.z).join(', ') + ').');
@@ -706,14 +1196,17 @@ function animar() {
   tempo += dt;
   const t = tempo;
   atualizarCaminhada(dt, t);
-  for (let k = NASCENDO.length - 1; k >= 0; k--) {               // peças das construções "brotando"
+  for (let k = NASCENDO.length - 1; k >= 0; k--) {               // peças dos objetos "brotando"
     const n = NASCENDO[k], f = suave(n.em, n.em + 0.35, t);
     if (t < n.em) continue;
-    n.m.visible = true;
-    n.m.scale.copy(n.escala).multiplyScalar(Math.max(0.01, f * (1 + 0.15 * Math.sin(f * Math.PI))));
-    if (f >= 1) { n.m.scale.copy(n.escala); NASCENDO.splice(k, 1); }
+    n.m.scale.setScalar(Math.max(0.001, f * (1 + 0.15 * Math.sin(f * Math.PI))));
+    if (f >= 1) { n.m.scale.setScalar(1); NASCENDO.splice(k, 1); }
   }
-  bj.atualizar(dt, t, { andando: ESTADO.modo === 'andando' });
+  for (let k = AGENDA.length - 1; k >= 0; k--) if (t >= AGENDA[k].em) AGENDA.splice(k, 1)[0].fn();
+  atualizarObjetosQueMexem(dt, t);
+  const lugarMeu = EU.dentro && OBJS.get(EU.dentro.nome)?.lugares.find(l => l.nome === EU.dentro.lugar);
+  if (EU.dentro) posicionarMontado();
+  bj.atualizar(dt, t, { andando: ESTADO.modo === 'andando', sentado: !!lugarMeu && lugarMeu.tipo === 'sentar' });
 
   // sol e sombra acompanham o Bjarki
   sol.target.position.copy(bjarki.position);

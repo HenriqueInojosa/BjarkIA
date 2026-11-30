@@ -20,3 +20,6 @@ __pycache__/
 
 # Memória do Bjarki no teste local (fica só no seu PC)
 cerebro/memoria.json
+
+# Memória do modo ensaio (recomeça do zero toda vez)
+cerebro/memoria_ensaio.json
