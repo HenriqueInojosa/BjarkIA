@@ -90,11 +90,11 @@ A memória fica em `cerebro\memoria.json`. Para ele "nascer de novo", apague ess
 
 Cada "pensamento" (um plano de 1 a 5 passos, que dura mais ou menos 1 a 2 minutos na tela) gasta mais ou menos:
 
-| Modelo (no `.env`) | Por pensamento | 1 hora com a ilha aberta (~40 pensamentos) |
+| Modelo (no `.env`) | Por pensamento | 1 hora com a ilha aberta (~30 pensamentos) |
 |---|---|---|
-| `claude-opus-5-5` (padrão) | ~US$ 0,04 a 0,08 | ~US$ 1,60 a 3,20 |
-| `claude-sonnet-5-5` | ~US$ 0,02 a 0,04 | ~US$ 0,80 a 1,60 |
-| `claude-haiku-5-5` | ~US$ 0,002 | ~US$ 0,08 |
+| `claude-opus-5-5` (padrão) | ~US$ 0,04 a 0,08 | ~US$ 1,20 a 2,40 |
+| `claude-sonnet-5-5` | ~US$ 0,02 a 0,04 | ~US$ 0,60 a 1,20 |
+| `claude-haiku-5-5` | ~US$ 0,002 | ~US$ 0,06 |
 
 Se você testar uns 15 minutos por dia com o Opus (~10 pensamentos), dá uns **US$ 12 a 24 por mês**. Travas de segurança:
 o servidor para depois de `LIMITE_PENSAMENTOS` (30 por padrão, ou seja, no máximo ~US$ 2,40 por vez que você liga),
