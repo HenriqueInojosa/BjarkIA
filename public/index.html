@@ -31,7 +31,26 @@ button[aria-pressed=true]{background:var(--accent);color:#fff}
 .bubble::after{content:"";position:absolute;left:50%;bottom:-10px;margin-left:-10px;border:10px solid transparent;border-bottom:0;border-top-color:#fff}
 .bubble.on{opacity:1}
 #erro{position:fixed;inset:0;display:none;place-items:center;text-align:center;padding:24px;font-size:18px}
-@media(max-width:600px){.top p{font-size:13px}button{padding:5px 12px;font-size:14px}}
+/* painel do cérebro (IA) */
+.cerebro{position:fixed;top:14px;right:16px;width:min(340px,42vw);max-height:calc(100% - 100px);overflow:auto;
+  background:var(--card);backdrop-filter:blur(6px);border-radius:18px;padding:10px 14px 12px;
+  box-shadow:0 4px 14px rgba(29,42,68,.18);font-size:14px;line-height:1.4}
+.cerebro h2{margin:0;font-size:18px;display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.cerebro h2 small{font-size:12px;font-weight:700;color:#4a5d82;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cerebro p{margin:6px 0}
+#cPensa{font-style:italic}
+.cerebro details{margin:4px 0}
+.cerebro summary{cursor:pointer;font-weight:700}
+.cerebro ol{margin:4px 0 0;padding-left:20px;max-height:140px;overflow:auto;font-size:13px}
+.cerebro form{display:flex;gap:6px;margin-top:8px}
+.cerebro input{flex:1;font:500 15px "Baloo 2",system-ui,sans-serif;padding:6px 12px;border-radius:999px;border:2px solid #c9d6ea;
+  background:#fff;color:var(--ink);min-height:40px}
+.cerebro input:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
+.cerebro form button{min-height:40px;padding:4px 14px;font-size:15px}
+.cerebro .rodape{margin-top:6px;font-size:12px;color:#4a5d82}
+.cerebro .erro{color:#b3261e;font-weight:700}
+@media(max-width:600px){.top p{font-size:13px}button{padding:5px 12px;font-size:14px}
+  .cerebro{top:auto;bottom:172px;left:12px;right:12px;width:auto;max-height:28vh;padding:8px 12px}}
 </style>
 </head>
 <body>
@@ -42,11 +61,20 @@ button[aria-pressed=true]{background:var(--accent);color:#fff}
   <span id="status">Explorando a ilha...</span>
 </div>
 <div class="bubble" id="bubble"></div>
+<aside class="cerebro" aria-label="Cérebro do Bjarki">
+  <h2>Cérebro do Bjarki <small id="cModelo">conectando...</small></h2>
+  <p id="cPensa">Procurando o cérebro...</p>
+  <p><b>Objetivo:</b> <span id="cObjetivo">—</span></p>
+  <details><summary>Diário</summary><ol id="cDiario"></ol></details>
+  <form id="cForm" hidden><input id="cTexto" maxlength="200" autocomplete="off" placeholder="Falar com o Bjarki..." aria-label="Mensagem para o Bjarki"><button>Enviar</button></form>
+  <div class="rodape" id="cCusto"></div>
+</aside>
 <div class="controles" role="group" aria-label="Controles">
   <button id="bSeguir" aria-pressed="true">Câmera segue o Bjarki</button>
   <button id="bGrade" aria-pressed="false">Mostrar grade</button>
   <button id="bAcenar">Acenar</button>
   <button id="bPassear" aria-pressed="true">Passear sozinho</button>
+  <button id="bIA" aria-pressed="false" hidden>Cérebro IA</button>
 </div>
 <div id="erro">Não consegui carregar o Three.js. Verifique sua internet e recarregue a página.</div>
 
@@ -346,8 +374,11 @@ MUNDO.acharCaminho = acharCaminho;
 // =====================================================================
 // 8. O "CÉREBRO" DO BJARKI: decide o que fazer
 // =====================================================================
-// Hoje ele decide no sorteio. Na etapa da IA, é esta função que vai perguntar
-// ao Claude "o que eu faço agora?" e receber de volta algo como { ir: [3, -2], fala: '...' }.
+// Dois cérebros:
+//  - SORTEIO: quando a página é aberta direto (dois cliques), ele passeia ao acaso, como antes.
+//  - CLAUDE: quando a página é aberta pelo servidor (python cerebro\servidor.py), ele pergunta
+//    ao servidor "o que eu faço agora?". O servidor manda o mapa + a memória para o Claude, que
+//    responde com um plano de 1 a 5 passos (andar, falar, fazer cara, gesto, construir).
 const FALAS = ['Que ilha linda!', 'HAHAHA! Areia nos pés!', 'Aqui vai ficar minha casa!', 'Vou construir um barco!',
   'ÔÔÔÔ! Que dia bonito!', 'Um dia isso aqui vira uma vila!', 'Ali dá uma bela taverna!', 'Escuta só esse mar!'];
 const sortear = lista => lista[Math.floor(Math.random() * lista.length)];
@@ -357,10 +388,156 @@ function decidirProximaAcao() {
   return { ir: [i, j], fala: Math.random() < 0.45 ? sortear(FALAS) : null, rosto: sortear(['sorriso', 'gargalhada', 'encantado', 'sorriso']) };
 }
 
+const IA = { disponivel: false, ligada: false, pensando: false, fila: [], eventos: [], custo: 0 };
+const el = id => document.getElementById(id);
+const painel = { modelo: el('cModelo'), pensa: el('cPensa'), objetivo: el('cObjetivo'), diario: el('cDiario'),
+  form: el('cForm'), texto: el('cTexto'), custo: el('cCusto'), botao: el('bIA') };
+const lembrar = texto => { IA.eventos.push(texto); if (IA.eventos.length > 12) IA.eventos.shift(); };
+
+function anotarNoDiario(quando, texto) {
+  const li = document.createElement('li');
+  li.textContent = (quando ? quando + ' · ' : '') + texto;
+  painel.diario.appendChild(li);
+  painel.diario.scrollTop = 1e6;
+}
+function ligarIA(sim) {
+  IA.ligada = sim;
+  alternar(painel.botao, sim);
+  painel.botao.textContent = sim ? 'Cérebro IA: ligado' : 'Cérebro IA: desligado';
+  if (!sim) { IA.fila.length = 0; painel.pensa.textContent = 'Cérebro desligado: agora ele passeia no sorteio.'; }
+}
+
+// O mapa em texto que o Claude "enxerga" (uma letra por quadradinho)
+function simbolo(i, j, bi, bk) {
+  if (i === bi && j === bk) return '@';
+  const k = i + ',' + j;
+  if (MUNDO.grade.has(k)) { const v = MUNDO.grade.get(k); return !v ? '.' : v.tipo === 'obra' ? '#' : v.tipo === 'arbusto' ? 'b' : 'A'; }
+  const t = tipoDoChao(i * CELULA, j * CELULA);
+  return t === 'grama' ? ',' : t === 'areia' ? ':' : '~';
+}
+function mapaDaIlha(bi, bk) {
+  const linhas = ['       i: -12 ... 12 (oeste -> leste)'];
+  for (let j = -12; j <= 12; j++) {
+    let s = '';
+    for (let i = -12; i <= 12; i++) s += simbolo(i, j, bi, bk) + ' ';
+    linhas.push(('j=' + j).padStart(5) + ': ' + s.trimEnd());
+  }
+  return linhas.join('\n');
+}
+
+async function pensar() {
+  IA.pensando = true;
+  status.textContent = 'Pensando...';
+  painel.pensa.textContent = 'Hmm... deixa eu pensar...';
+  const [bi, bk] = MUNDO.celulaEm(bjarki.position.x, bjarki.position.z);
+  const eventos = IA.eventos.splice(0);
+  try {
+    const r = await fetch('/api/pensar', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bjarki: { i: bi, j: bk }, mapa: mapaDaIlha(bi, bk), eventos,
+        livres: [...MUNDO.grade.keys()].filter(k => MUNDO.grade.get(k) === null).map(k => k.split(',').map(Number)) }) });
+    const dados = await r.json();
+    if (!r.ok) throw new Error(dados.erro || 'Erro ' + r.status);
+    const d = dados.decisao;
+    IA.fila.push(...d.passos.slice(0, 5));
+    painel.pensa.textContent = '"' + d.pensamento + '"';
+    painel.objetivo.textContent = d.objetivo;
+    anotarNoDiario('agora', d.diario);
+    IA.custo += dados.custo;
+    painel.custo.textContent = 'Gasto desta sessão: US$ ' + IA.custo.toFixed(3) + ' · pensamentos restantes: ' + dados.restantes;
+  } catch (e) {
+    IA.eventos.unshift(...eventos);
+    ligarIA(false);                                               // em caso de erro, desliga para não gastar à toa
+    painel.pensa.innerHTML = '';
+    const b = document.createElement('span'); b.className = 'erro'; b.textContent = 'Erro: ' + e.message;
+    painel.pensa.append(b, ' Ele voltou para o sorteio. Clique em "Cérebro IA" para tentar de novo.');
+  }
+  IA.pensando = false;
+  ESTADO.fimParado = tempo + 0.5;
+}
+
+// Executa UM passo do plano que o Claude mandou
+function executarPasso(p) {
+  if (p.rosto) bj.rosto = p.rosto;
+  if (p.fala) falar(p.fala);
+  let andando = false;
+  if (p.construir) andando = irConstruir(p.construir);
+  else if (p.ir_para) {
+    andando = MUNDO.irPara(p.ir_para.i, p.ir_para.j);
+    if (!andando) lembrar('Você tentou ir até (' + p.ir_para.i + ', ' + p.ir_para.j + '), mas não tinha caminho até lá.');
+  }
+  if (p.gesto) { if (andando) ESTADO.aoChegar = ESTADO.aoChegar || (() => fazer(p.gesto, 2.2)); else fazer(p.gesto, 2.2); }
+  if (!andando) ESTADO.fimParado = tempo + (p.fala ? 2.8 : 1.2);
+}
+
+// =====================================================================
+// 8b. CONSTRUIR com peças básicas (bloco, cilindro, cone, esfera)
+// =====================================================================
+const OBRAS = new THREE.Group();
+scene.add(OBRAS);
+const GEO = { bloco: new THREE.BoxGeometry(1, 1, 1), cilindro: new THREE.CylinderGeometry(0.5, 0.5, 1, 18),
+  cone: new THREE.ConeGeometry(0.5, 1, 18), esfera: new THREE.SphereGeometry(0.5, 18, 14) };
+const MATS = new Map();                                          // um material por cor (reaproveita)
+const matDaCor = cor => {
+  const c = /^#[0-9a-f]{6}$/i.test(cor) ? cor.toLowerCase() : '#8b5a2b';
+  if (!MATS.has(c)) MATS.set(c, mat(c));
+  return MATS.get(c);
+};
+const limitar = (v, a, b, padrao) => Number.isFinite(v) ? Math.min(b, Math.max(a, v)) : padrao;
+const NASCENDO = [];                                             // peças "brotando" com animação
+
+function criarPeca(p) {
+  const m = sombra(new THREE.Mesh(GEO[p.forma] || GEO.bloco, matDaCor(p.cor)));
+  const w = limitar(p.largura, 0.05, 6, 1), h = limitar(p.altura, 0.05, 10, 1), d = limitar(p.profundidade, 0.05, 6, 1);
+  m.scale.set(w, h, d);
+  m.rotation.set(limitar(p.inclinacao, -180, 180, 0) * Math.PI / 180, limitar(p.giro, -360, 360, 0) * Math.PI / 180, 0, 'YXZ');
+  m.position.set(limitar(p.x, -2.5, 2.5, 0), limitar(p.y, 0, 12, 0) + h / 2, limitar(p.z, -2.5, 2.5, 0));
+  return m;
+}
+function construir(c, i, j, instantaneo) {
+  if (!MUNDO.livre(i, j)) return false;
+  const g = new THREE.Group(), pecas = (c.pecas || []).slice(0, 40);
+  g.position.copy(MUNDO.centroDa(i, j));
+  pecas.forEach((p, k) => {
+    const m = criarPeca(p);
+    g.add(m);
+    if (!instantaneo) { NASCENDO.push({ m, em: tempo + 0.3 * k, escala: m.scale.clone() }); m.visible = false; }
+  });
+  OBRAS.add(g);
+  MUNDO.grade.set(i + ',' + j, { tipo: 'obra', nome: c.nome, objeto: g });
+  if (instantaneo) return true;
+  bjarki.rotation.y = Math.atan2(g.position.x - bjarki.position.x, g.position.z - bjarki.position.z);   // olha para a obra
+  status.textContent = 'Construindo: ' + c.nome;
+  ESTADO.fimParado = tempo + 0.3 * pecas.length + 1.5;
+  setTimeout(() => fazer('joinha', 2), (0.3 * pecas.length + 0.2) * 1000);
+  lembrar('Você terminou de construir "' + c.nome + '" em (' + i + ', ' + j + ').');
+  fetch('/api/construido', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ nome: c.nome, onde: { i, j }, pecas }) }).catch(() => {});
+  return true;
+}
+function irConstruir(c) {
+  let { i, j } = c.onde;
+  if (!MUNDO.livre(i, j)) {                                      // lugar ocupado: usa o livre mais perto
+    const alt = celulaLivreMaisPerto(i * CELULA, j * CELULA);
+    if (!alt) return false;
+    lembrar('O quadradinho (' + i + ', ' + j + ') não estava livre, então "' + c.nome + '" foi para (' + alt[0] + ', ' + alt[1] + ').');
+    [i, j] = alt;
+  }
+  const vizinhos = [];                                           // fica do lado da obra, não em cima
+  for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) if ((a || b) && MUNDO.livre(i + a, j + b)) vizinhos.push([i + a, j + b]);
+  vizinhos.sort((p, q) => Math.hypot(p[0] * CELULA - bjarki.position.x, p[1] * CELULA - bjarki.position.z) -
+                          Math.hypot(q[0] * CELULA - bjarki.position.x, q[1] * CELULA - bjarki.position.z));
+  for (const v of vizinhos) {
+    const centro = MUNDO.centroDa(...v);
+    if (irPara(centro.x, centro.z, 'Indo construir: ' + c.nome)) { ESTADO.aoChegar = () => construir(c, i, j); return true; }
+  }
+  lembrar('Você não conseguiu chegar perto de (' + i + ', ' + j + ') para construir "' + c.nome + '".');
+  return false;
+}
+
 // =====================================================================
 // 9. ANDAR: o Bjarki vai até um ponto, virando e balançando as pernas
 // =====================================================================
-const ESTADO = { modo: 'parado', destino: null, paradas: [], fimParado: 1.5, passear: true };
+const ESTADO = { modo: 'parado', destino: null, paradas: [], fimParado: 1.5, passear: true, aoChegar: null };
 const VELOCIDADE = 1.7;
 bjarki.position.set(0, alturaEm(0, 0), 0);
 const status = document.getElementById('status');
@@ -370,6 +547,7 @@ function irPara(x, z, motivo) {
   const de = celulaLivreMaisPerto(bjarki.position.x, bjarki.position.z), ate = celulaLivreMaisPerto(x, z);
   const caminho = de && ate && acharCaminho(de, ate);
   if (!caminho) return false;
+  ESTADO.aoChegar = null;                                        // um caminho novo cancela o "quando chegar" antigo
   ESTADO.paradas = caminho.slice(1).map(([i, j]) => MUNDO.centroDa(i, j));
   const [ci, cj] = MUNDO.celulaEm(x, z);
   if (MUNDO.livre(ci, cj) || tipoDoChao(x, z) === 'areia') ESTADO.paradas.push(V(x, 0, z));   // termina no ponto exato
@@ -389,10 +567,17 @@ function atualizarCaminhada(dt, t) {   // move e vira o Bjarki; as pernas quem m
       ESTADO.destino = ESTADO.paradas.shift();                   // chegou numa parada do caminho: segue para a próxima
     } else if (d < 0.2) {
       ESTADO.modo = 'parado';
-      ESTADO.fimParado = t + 1.5 + Math.random() * 3;
       status.textContent = 'Olhando em volta...';
-      bj.rosto = sortear(['gargalhada', 'sorriso', 'encantado']);
-      if (Math.random() < 0.3) fazer('comemorar', 1.8); else if (Math.random() < 0.5) falar(sortear(FALAS));
+      if (ESTADO.aoChegar) {                                     // tinha algo para fazer ao chegar (ex.: construir)
+        const fn = ESTADO.aoChegar; ESTADO.aoChegar = null;
+        ESTADO.fimParado = t + 1;
+        fn();
+      } else if (IA.ligada) ESTADO.fimParado = t + 1.2;
+      else {
+        ESTADO.fimParado = t + 1.5 + Math.random() * 3;
+        bj.rosto = sortear(['gargalhada', 'sorriso', 'encantado']);
+        if (Math.random() < 0.3) fazer('comemorar', 1.8); else if (Math.random() < 0.5) falar(sortear(FALAS));
+      }
     } else {
       // vira devagarinho para o destino
       const alvo = Math.atan2(dx, dz);
@@ -404,7 +589,10 @@ function atualizarCaminhada(dt, t) {   // move e vira o Bjarki; as pernas quem m
       bjarki.position.x += Math.sin(bjarki.rotation.y) * vel * dt;
       bjarki.position.z += Math.cos(bjarki.rotation.y) * vel * dt;
     }
-  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto') {
+  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto' && IA.ligada) {
+    if (IA.fila.length) executarPasso(IA.fila.shift());            // ainda tem passos do plano: faz o próximo
+    else if (!IA.pensando && !document.hidden) pensar();          // acabou o plano: pergunta ao Claude (só com a aba visível)
+  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto' && !IA.pensando) {
     const plano = decidirProximaAcao();
     if (MUNDO.irPara(...plano.ir)) {
       bj.rosto = plano.rosto;
@@ -431,6 +619,38 @@ document.getElementById('bPassear').onclick = e => {
   if (!ESTADO.passear && ESTADO.modo === 'parado') status.textContent = 'Esperando você clicar na grama';
 };
 
+painel.botao.onclick = () => ligarIA(!IA.ligada);
+painel.form.onsubmit = e => {                                    // o Henrique fala com o Bjarki
+  e.preventDefault();
+  const txt = painel.texto.value.trim();
+  if (!txt) return;
+  painel.texto.value = '';
+  lembrar('O Henrique disse para você: "' + txt + '"');
+  anotarNoDiario('você', txt);
+  if (!IA.ligada) ligarIA(true);
+  IA.fila.length = 0;                                            // larga o plano atual para responder
+  if (!ESTADO.passear) alternar(el('bPassear'), ESTADO.passear = true);
+  if (ESTADO.modo === 'parado') ESTADO.fimParado = 0;
+  falar('Hã? Deixa eu pensar...');
+};
+
+// Ao abrir: procura o servidor do cérebro. Se achar, carrega a memória e as construções.
+fetch('/api/estado').then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(dados => {
+  IA.disponivel = true;
+  painel.modelo.textContent = dados.modelo === 'ensaio' ? 'modo ensaio (grátis)' : dados.modelo;
+  painel.botao.hidden = false;
+  painel.form.hidden = false;
+  painel.objetivo.textContent = dados.memoria.objetivo;
+  for (const d of dados.memoria.diario.slice(-15)) anotarNoDiario(d.quando, d.texto);
+  for (const o of dados.memoria.obras) construir(o, o.onde.i, o.onde.j, true);
+  painel.custo.textContent = 'Pensamentos restantes nesta execução: ' + dados.restantes;
+  ligarIA(true);
+  painel.pensa.textContent = 'Acordando...';
+}).catch(() => {
+  painel.modelo.textContent = 'sorteio';
+  painel.pensa.textContent = 'Sem cérebro de IA: a página foi aberta direto. Para o Claude decidir, rode  python cerebro\\servidor.py  e abra http://localhost:8000';
+});
+
 // =====================================================================
 // 11. CÂMERA (arrastar para girar, rodinha/pinça para zoom, clique para mandar ele andar)
 // (o controle da câmera também vem do bjarki.js)
@@ -442,7 +662,7 @@ const cam = Bjarki.controleOrbital(canvas, camera, {
 });
 function clicar(ponto) {
   raycaster.setFromCamera(ponto, camera);
-  if (raycaster.intersectObject(bjarki, true).length) { fazer('comemorar', 1.8, 'HAHAHA!'); return; }
+  if (raycaster.intersectObject(bjarki, true).length) { fazer('comemorar', 1.8, 'HAHAHA!'); lembrar('O Henrique clicou em você e te fez rir.'); return; }
   const naArvore = raycaster.intersectObject(VEGETACAO, true)[0];
   if (naArvore) {
     let o = naArvore.object; while (o && !o.userData.celula) o = o.parent;
@@ -451,7 +671,10 @@ function clicar(ponto) {
       if (viz.length) {
         viz.sort((a, b) => Math.hypot(a[0] * CELULA - bjarki.position.x, a[1] * CELULA - bjarki.position.z) - Math.hypot(b[0] * CELULA - bjarki.position.x, b[1] * CELULA - bjarki.position.z));
         const c = MUNDO.centroDa(...viz[0]);
-        if (irPara(c.x, c.z, 'Indo ver a árvore!')) falar(sortear(['Que árvore bonita!', 'Daqui sai uma boa madeira!', 'Vou abraçar essa árvore!']));
+        if (irPara(c.x, c.z, 'Indo ver a árvore!')) {
+          lembrar('O Henrique te mandou ir ver a árvore em (' + i + ', ' + j + ').');
+          falar(sortear(['Que árvore bonita!', 'Daqui sai uma boa madeira!', 'Vou abraçar essa árvore!']));
+        }
       }
       return;
     }
@@ -459,8 +682,9 @@ function clicar(ponto) {
   const hit = raycaster.intersectObject(chao)[0];
   if (!hit) return;
   if (tipoDoChao(hit.point.x, hit.point.z) === 'agua') { falar('Brrr! Sem barco eu não vou!'); return; }
-  if (!irPara(hit.point.x, hit.point.z, 'Indo aonde você clicou!')) falar('Hmm, não dá pra chegar ali...');
-  else if (Math.random() < 0.5) falar(sortear(['Tô indo!', 'Pode deixar!', 'Lá vou eu!']));
+  if (!irPara(hit.point.x, hit.point.z, 'Indo aonde você clicou!')) { falar('Hmm, não dá pra chegar ali...'); return; }
+  lembrar('O Henrique clicou e te mandou ir até (' + MUNDO.celulaEm(hit.point.x, hit.point.z).join(', ') + ').');
+  if (Math.random() < 0.5) falar(sortear(['Tô indo!', 'Pode deixar!', 'Lá vou eu!']));
 }
 function ajustar() {
   renderer.setSize(innerWidth, innerHeight, false);
@@ -480,6 +704,13 @@ function animar() {
   tempo += dt;
   const t = tempo;
   atualizarCaminhada(dt, t);
+  for (let k = NASCENDO.length - 1; k >= 0; k--) {               // peças das construções "brotando"
+    const n = NASCENDO[k], f = suave(n.em, n.em + 0.35, t);
+    if (t < n.em) continue;
+    n.m.visible = true;
+    n.m.scale.copy(n.escala).multiplyScalar(Math.max(0.01, f * (1 + 0.15 * Math.sin(f * Math.PI))));
+    if (f >= 1) { n.m.scale.copy(n.escala); NASCENDO.splice(k, 1); }
+  }
   bj.atualizar(dt, t, { andando: ESTADO.modo === 'andando' });
 
   // sol e sombra acompanham o Bjarki
