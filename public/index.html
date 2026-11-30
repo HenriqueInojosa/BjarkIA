@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A ilha do Bjarki</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+/* A ilha do Bjarki: o mesmo Bjarki do bjarki_3d.html, agora solto numa ilhinha vazia.
+   Etapa 1: ilha + caminhada. Próximas etapas: construir na grade e a IA (Claude) decidindo. */
+:root{color-scheme:light;--ink:#1d2a44;--accent:#e8832a;--card:rgba(255,255,255,.84)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden;background:#bfe3fa}
+body{font:16px/1.5 "Baloo 2",system-ui,sans-serif;color:var(--ink)}
+#stage{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#stage:active{cursor:grabbing}
+.top{position:fixed;top:14px;left:16px;right:16px;pointer-events:none}
+h1{margin:0;font-size:clamp(28px,5vw,44px);line-height:1.05;font-weight:800;text-shadow:0 2px 0 rgba(255,255,255,.6)}
+.top p{margin:2px 0 0;font-size:15px;color:#2a3d63}
+#status{display:inline-block;margin-top:6px;padding:2px 12px;border-radius:999px;background:var(--card);font-weight:700;font-size:14px}
+.controles{position:fixed;left:0;right:0;bottom:14px;display:flex;flex-wrap:wrap;gap:6px 8px;justify-content:center;padding:0 12px}
+button{font:700 16px "Baloo 2",system-ui,sans-serif;min-height:44px;padding:6px 18px;border:0;border-radius:999px;
+  background:var(--card);color:var(--ink);box-shadow:0 4px 14px rgba(29,42,68,.18);cursor:pointer;backdrop-filter:blur(6px)}
+button:hover{background:#fff}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button[aria-pressed=true]{background:var(--accent);color:#fff}
+.bubble{position:fixed;left:0;top:0;transform:translate(-50%,-100%);background:#fff;color:var(--ink);
+  font-weight:800;font-size:clamp(16px,2.2vw,22px);padding:7px 15px;border-radius:18px;white-space:nowrap;
+  box-shadow:0 6px 18px rgba(29,42,68,.2);opacity:0;transition:opacity .25s;pointer-events:none}
+.bubble::after{content:"";position:absolute;left:50%;bottom:-10px;margin-left:-10px;border:10px solid transparent;border-bottom:0;border-top-color:#fff}
+.bubble.on{opacity:1}
+#erro{position:fixed;inset:0;display:none;place-items:center;text-align:center;padding:24px;font-size:18px}
+@media(max-width:600px){.top p{font-size:13px}button{padding:5px 12px;font-size:14px}}
+</style>
+</head>
+<body>
+<canvas id="stage" aria-label="O Bjarki andando sozinho por uma ilhinha no meio do mar"></canvas>
+<div class="top">
+  <h1>A ilha do Bjarki</h1>
+  <p>Arraste para girar · role ou belisque para zoom · clique na grama para mandar ele ir lá</p>
+  <span id="status">Explorando a ilha...</span>
+</div>
+<div class="bubble" id="bubble"></div>
+<div class="controles" role="group" aria-label="Controles">
+  <button id="bSeguir" aria-pressed="true">Câmera segue o Bjarki</button>
+  <button id="bGrade" aria-pressed="false">Mostrar grade</button>
+  <button id="bAcenar">Acenar</button>
+  <button id="bPassear" aria-pressed="true">Passear sozinho</button>
+</div>
+<div id="erro">Não consegui carregar o Three.js. Verifique sua internet e recarregue a página.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<!-- O Bjarki mora no arquivo bjarki.js (precisa estar na MESMA pasta que esta página) -->
+<script src="bjarki.js"></script>
+<script>
+{
+if (!window.THREE || !window.Bjarki) {
+  const erro = document.getElementById('erro');
+  if (window.THREE) erro.textContent = 'Não achei o arquivo bjarki.js. Ele precisa estar na mesma pasta que esta página.';
+  erro.style.display = 'grid';
+  throw new Error('faltou THREE ou bjarki.js');
+}
+const { V, suave } = Bjarki;
+
+// =====================================================================
+// 1. CENA, CÂMERA, RENDERIZADOR E LUZES
+// =====================================================================
+const canvas = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xcfe9fb, 140, 520);
+const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 1200);
+
+scene.add(new THREE.HemisphereLight(0xe4f2ff, 0xffe2c4, 0.6));
+const sol = new THREE.DirectionalLight(0xfff1dd, 0.85);
+sol.castShadow = true;
+sol.shadow.mapSize.set(2048, 2048);
+sol.shadow.bias = -0.0005;
+Object.assign(sol.shadow.camera, { left: -14, right: 14, top: 14, bottom: -14, near: 1, far: 80 });
+scene.add(sol, sol.target);
+const SOL_OFFSET = V(16, 34, 20);       // o sol acompanha o Bjarki para a sombra dele ficar sempre nítida
+const contraLuz = new THREE.DirectionalLight(0xffc68e, 0.3);
+contraLuz.position.set(-5, 4, -6);
+scene.add(contraLuz);
+
+
+// =====================================================================
+// 2. O BJARKI (vem pronto do bjarki.js) e ajudantes de desenho para a ilha
+// =====================================================================
+const bj = Bjarki.criarBjarki(renderer);
+const bjarki = bj.grupo;
+scene.add(bjarki);
+const rampa = new THREE.DataTexture(new Uint8Array([120, 195, 255]), 3, 1, THREE.RedFormat);   // mesmo estilo "toon" do Bjarki
+rampa.minFilter = rampa.magFilter = THREE.NearestFilter;
+rampa.needsUpdate = true;
+const mat = (cor, extra = {}) => new THREE.MeshToonMaterial({ color: cor, gradientMap: rampa, ...extra });
+let semente = 7;
+const sorte = () => (semente = (semente * 16807) % 2147483647) / 2147483647;   // "aleatório" que sai sempre igual
+const BOLA = new THREE.SphereGeometry(1, 18, 14);
+
+// =====================================================================
+// 6. A ILHA (céu, mar, areia, grama e nuvens)
+// =====================================================================
+const NIVEL_MAR = -0.5;
+// Formato da ilha: um círculo "amassado" para não ficar perfeito demais
+const raioIlha = ang => 40 + 4 * Math.sin(3 * ang + 0.4) + 2.5 * Math.sin(5 * ang + 2.1) + 1.2 * Math.sin(9 * ang);
+const ondulado = (x, z) => Math.sin(x * 0.14) * Math.cos(z * 0.11) + 0.5 * Math.sin(x * 0.045 + z * 0.07);
+// Altura do chão em qualquer ponto (o Bjarki usa isso para pisar certinho)
+function alturaEm(x, z) {
+  const r = Math.hypot(x, z), R = raioIlha(Math.atan2(z, x));
+  const grama = 0.18 * ondulado(x, z);
+  if (r < R - 7) return grama;
+  if (r < R) return grama + (NIVEL_MAR - 0.02 - grama) * suave(R - 7, R, r);          // praia descendo até a água
+  return NIVEL_MAR - 0.02 - 2.5 * suave(R, R + 14, r);                               // fundo do mar
+}
+const tipoDoChao = (x, z) => {
+  const r = Math.hypot(x, z), R = raioIlha(Math.atan2(z, x));
+  return r < R - 8 ? 'grama' : r < R - 0.8 ? 'areia' : 'agua';
+};
+
+{ // céu: uma bola gigante pintada por dentro, azul em cima e clarinho no horizonte
+  const ceu = new THREE.Mesh(new THREE.SphereGeometry(900, 32, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    uniforms: { cima: { value: new THREE.Color(0x4f9be0) }, baixo: { value: new THREE.Color(0xd6eefc) } },
+    vertexShader: 'varying float h; void main(){ h = normalize(position).y; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+    fragmentShader: 'uniform vec3 cima; uniform vec3 baixo; varying float h; void main(){ gl_FragColor = vec4(mix(baixo, cima, smoothstep(0.0, 0.45, h)), 1.0); }'
+  }));
+  scene.add(ceu);
+}
+
+const chao = (() => { // terreno da ilha: uma "folha" com 200x200 quadradinhos, cada ponto na altura certa
+  const geo = new THREE.PlaneGeometry(140, 140, 200, 200);
+  geo.rotateX(-Math.PI / 2);
+  const p = geo.attributes.position, cores = [];
+  const verde1 = new THREE.Color(0x86c967), verde2 = new THREE.Color(0x6fb85a), areia = new THREE.Color(0xf3dfa6),
+    molhada = new THREE.Color(0xd9bf87), cor = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), z = p.getZ(i), y = alturaEm(x, z);
+    p.setY(i, y);
+    const r = Math.hypot(x, z), R = raioIlha(Math.atan2(z, x));
+    cor.copy(verde1).lerp(verde2, suave(-0.4, 0.6, ondulado(x * 1.7, z * 1.7)));
+    const borda = R - 8 + 0.7 * Math.sin(Math.atan2(z, x) * 18);              // contorno da grama com "dentinhos"
+    cor.lerp(areia, suave(borda - 0.3, borda + 0.3, r));
+    cor.lerp(molhada, suave(R - 1.8, R, r));
+    cores.push(cor.r, cor.g, cor.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(cores, 3));
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, mat(0xffffff, { vertexColors: true }));
+  m.receiveShadow = true;
+  scene.add(m);
+  return m;
+})();
+
+{ // mar (um pouco transparente, para a areia aparecer na parte rasa)
+  const mar = new THREE.Mesh(new THREE.CircleGeometry(1000, 64), mat(0x39a7d8, { transparent: true, opacity: 0.82 }));
+  mar.rotation.x = -Math.PI / 2;
+  mar.position.y = NIVEL_MAR;
+  scene.add(mar);
+}
+
+const espuma = (() => { // espuma branca contornando a praia (ela "respira" no loop, como ondinhas)
+  const n = 160, pos = [], idx = [];
+  for (let i = 0; i <= n; i++) {
+    const a = i / n * Math.PI * 2, R = raioIlha(a);
+    for (const r of [R - 0.7, R + 1.4]) pos.push(Math.cos(a) * r, NIVEL_MAR + 0.03, Math.sin(a) * r);
+    if (i < n) { const k = i * 2; idx.push(k, k + 2, k + 1, k + 1, k + 2, k + 3); }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx); geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7, side: THREE.DoubleSide, depthWrite: false }));
+  scene.add(m);
+  return m;
+})();
+
+const NUVENS = [];
+for (let i = 0; i < 9; i++) { // nuvens fofinhas feitas de bolas
+  const g = new THREE.Group(), a = i / 9 * Math.PI * 2 + sorte(), r = 150 + sorte() * 180;
+  g.position.set(Math.cos(a) * r, 70 + sorte() * 45, Math.sin(a) * r);
+  for (let k = 0; k < 5; k++) {
+    const b = new THREE.Mesh(BOLA, mat(0xffffff));
+    b.position.set((k - 2) * 5 + sorte() * 2, sorte() * 2.5 - (Math.abs(k - 2) * 1.2), sorte() * 4);
+    b.scale.setScalar(5 + sorte() * 3 - Math.abs(k - 2));
+    g.add(b);
+  }
+  g.scale.setScalar(1.3 + sorte() * 1.1);
+  scene.add(g);
+  NUVENS.push({ g, vel: 0.004 + sorte() * 0.006 });
+}
+
+// =====================================================================
+// 7. A GRADE DE CONSTRUÇÃO (preparada para a próxima etapa)
+// =====================================================================
+// A ilha é dividida em quadradinhos de 4x4 (o Bjarki cabe certinho em um). Vazio = null; com árvore = { tipo: 'pinheiro', ... }.
+// Na próxima etapa, "construir(i, j, 'parede')" vai colocar uma peça num quadradinho.
+const CELULA = 4;
+const MUNDO = { celula: CELULA, grade: new Map() };
+for (let i = -12; i <= 12; i++) for (let j = -12; j <= 12; j++) {
+  const cantos = [[-1, -1], [1, -1], [-1, 1], [1, 1]].map(([a, b]) => [(i + a / 2) * CELULA, (j + b / 2) * CELULA]);
+  if (cantos.every(([x, z]) => tipoDoChao(x, z) === 'grama')) MUNDO.grade.set(i + ',' + j, null);
+}
+MUNDO.centroDa = (i, j) => V(i * CELULA, alturaEm(i * CELULA, j * CELULA), j * CELULA);
+MUNDO.celulaEm = (x, z) => [Math.round(x / CELULA), Math.round(z / CELULA)];
+MUNDO.livre = (i, j) => MUNDO.grade.has(i + ',' + j) && MUNDO.grade.get(i + ',' + j) === null;
+
+const linhasGrade = (() => { // as linhas da grade (aparecem no botão "Mostrar grade")
+  const pos = [], h = CELULA / 2;
+  for (const chave of MUNDO.grade.keys()) {
+    const [i, j] = chave.split(',').map(Number), cx = i * CELULA, cz = j * CELULA;
+    const q = [[cx - h, cz - h], [cx + h, cz - h], [cx + h, cz + h], [cx - h, cz + h]];
+    for (let k = 0; k < 4; k++) {
+      const [x1, z1] = q[k], [x2, z2] = q[(k + 1) % 4];
+      pos.push(x1, alturaEm(x1, z1) + 0.06, z1, x2, alturaEm(x2, z2) + 0.06, z2);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  const l = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45 }));
+  l.visible = false;
+  scene.add(l);
+  return l;
+})();
+
+// =====================================================================
+// 7b. ÁRVORES, ARBUSTOS E PEDRAS
+// =====================================================================
+// Cada árvore ou arbusto OCUPA um quadradinho da grade (o Bjarki desvia dele).
+// Pensando no futuro: cada árvore guarda quanta madeira tem, para ele cortar e construir.
+const VEGETACAO = new THREE.Group();
+scene.add(VEGETACAO);
+const ARVORES = [];
+const M = {
+  tronco: mat(0x7a4a2b), troncoEsc: mat(0x5e3820),
+  pinho: [mat(0x2f7a4f), mat(0x3a8c58), mat(0x46a063)],
+  copa: [mat(0x5fae4a), mat(0x72c057), mat(0x86cf63)],
+  arbusto: [mat(0x4f9e45), mat(0x63b252)],
+  pedra: [mat(0xa3a7ad), mat(0x8d9299), mat(0xb7bbc0)],
+  fruta: mat(0xe0473c)
+};
+const sombra = m => { m.castShadow = true; m.receiveShadow = true; return m; };
+const poe = (m, pos, esc) => { m.position.copy(pos); if (esc) m.scale.copy(esc); return m; };   // posiciona (e estica) uma peça
+
+function criarPinheiro() {                                     // pinheiro nórdico: tronco + 3 "cones" empilhados
+  const g = new THREE.Group(), alt = 0.85 + sorte() * 0.4;
+  g.add(poe(sombra(new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.4, 2.2, 10), M.tronco)), V(0, 1.1, 0)));
+  [[2.1, 3.2, 2.2], [1.65, 2.8, 3.8], [1.15, 2.4, 5.3]].forEach(([r, h, y], k) => {
+    const c = sombra(new THREE.Mesh(new THREE.ConeGeometry(r, h, 9), M.pinho[k]));
+    c.position.y = y; c.rotation.y = sorte() * 3;
+    g.add(c);
+  });
+  g.scale.set(1, alt, 1);
+  return g;
+}
+function criarArvoreRedonda() {                                // árvore fofinha de copa redonda, às vezes com frutinhas
+  const g = new THREE.Group();
+  g.add(poe(sombra(new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.45, 3, 10), M.tronco)), V(0, 1.5, 0)));
+  const bolas = [[0, 4.2, 0, 1.9], [1.1, 3.7, 0.4, 1.3], [-1.0, 3.8, -0.3, 1.35], [0.2, 3.6, -1.0, 1.25], [-0.2, 5.1, 0.3, 1.2]];
+  const cor = M.copa[Math.floor(sorte() * 3)];
+  for (const [x, y, z, r] of bolas) g.add(poe(sombra(new THREE.Mesh(BOLA, cor)), V(x, y, z), V(r, r * 0.9, r)));
+  if (sorte() < 0.5) for (let k = 0; k < 6; k++) {
+    const a = sorte() * Math.PI * 2, f = new THREE.Mesh(BOLA, M.fruta);
+    f.position.set(Math.cos(a) * 1.75, 3.4 + sorte() * 1.4, Math.sin(a) * 1.75); f.scale.setScalar(0.22);
+    g.add(f);
+  }
+  g.scale.setScalar(0.85 + sorte() * 0.3);
+  return g;
+}
+function criarArbusto() {
+  const g = new THREE.Group();
+  for (let k = 0; k < 4; k++) {
+    const r = 0.7 + sorte() * 0.45, a = k / 4 * Math.PI * 2 + sorte();
+    g.add(poe(sombra(new THREE.Mesh(BOLA, M.arbusto[k % 2])), V(Math.cos(a) * 0.7, r * 0.55, Math.sin(a) * 0.7), V(r, r * 0.8, r)));
+  }
+  return g;
+}
+function criarPedra(tam) {
+  const p = sombra(new THREE.Mesh(new THREE.DodecahedronGeometry(1, 0), M.pedra[Math.floor(sorte() * 3)]));
+  p.scale.set(tam * (1 + sorte() * 0.5), tam * (0.5 + sorte() * 0.3), tam * (1 + sorte() * 0.4));
+  p.rotation.set(sorte(), sorte() * 6, sorte());
+  return p;
+}
+
+for (const chave of MUNDO.grade.keys()) {                      // espalha as plantas (mais na beirada, centro livre)
+  const [i, j] = chave.split(',').map(Number), longe = Math.hypot(i, j);
+  if (longe < 2.5) continue;                                     // deixa o meio livre para o Bjarki começar a construir
+  const chance = 0.06 + 0.3 * suave(3.5, 8, longe), sorteio = sorte();
+  let tipo = null;
+  if (sorteio < chance) tipo = sorte() < 0.65 ? 'pinheiro' : 'arvore';
+  else if (sorteio < chance + 0.05) tipo = 'arbusto';
+  if (!tipo) continue;
+  const obj = tipo === 'pinheiro' ? criarPinheiro() : tipo === 'arvore' ? criarArvoreRedonda() : criarArbusto();
+  const c = MUNDO.centroDa(i, j);
+  obj.position.set(c.x + (sorte() - 0.5) * 0.8, c.y - 0.05, c.z + (sorte() - 0.5) * 0.8);
+  obj.rotation.y = sorte() * Math.PI * 2;
+  obj.userData.celula = [i, j];
+  VEGETACAO.add(obj);
+  MUNDO.grade.set(chave, { tipo, madeira: tipo === 'arbusto' ? 0 : 3, objeto: obj });
+  if (tipo !== 'arbusto') ARVORES.push({ obj, fase: sorte() * 6 });
+}
+for (let k = 0; k < 14; k++) {                                 // pedras na praia e na beira da água
+  const a = sorte() * Math.PI * 2, R = raioIlha(a), r = R - 5 + sorte() * 6.5;
+  const p = criarPedra(0.5 + sorte() * 0.9);
+  p.position.set(Math.cos(a) * r, alturaEm(Math.cos(a) * r, Math.sin(a) * r), Math.sin(a) * r);
+  VEGETACAO.add(p);
+}
+
+// Caminho desviando das árvores: procura, quadradinho por quadradinho, o jeito mais curto de chegar
+const passavel = (i, j) => MUNDO.livre(i, j);
+function celulaLivreMaisPerto(x, z) {
+  let melhor = null, dm = Infinity;
+  for (const [chave, v] of MUNDO.grade) {
+    if (v !== null) continue;
+    const [i, j] = chave.split(',').map(Number), d = Math.hypot(i * CELULA - x, j * CELULA - z);
+    if (d < dm) { dm = d; melhor = [i, j]; }
+  }
+  return melhor;
+}
+function acharCaminho(de, para) {                              // busca em largura (BFS) com 8 direções
+  const chave = ([i, j]) => i + ',' + j, veio = new Map([[chave(de), null]]), fila = [de];
+  while (fila.length) {
+    const atual = fila.shift();
+    if (atual[0] === para[0] && atual[1] === para[1]) {
+      const caminho = [];
+      for (let c = atual; c; c = veio.get(chave(c))) caminho.unshift(c);
+      return caminho;
+    }
+    for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {
+      if (!di && !dj) continue;
+      const n = [atual[0] + di, atual[1] + dj];
+      if (veio.has(chave(n)) || !passavel(...n)) continue;
+      if (di && dj && (!passavel(atual[0] + di, atual[1]) || !passavel(atual[0], atual[1] + dj))) continue;  // não corta quina de árvore
+      veio.set(chave(n), atual);
+      fila.push(n);
+    }
+  }
+  return null;                                                   // não tem como chegar
+}
+MUNDO.acharCaminho = acharCaminho;
+
+// =====================================================================
+// 8. O "CÉREBRO" DO BJARKI: decide o que fazer
+// =====================================================================
+// Hoje ele decide no sorteio. Na etapa da IA, é esta função que vai perguntar
+// ao Claude "o que eu faço agora?" e receber de volta algo como { ir: [3, -2], fala: '...' }.
+const FALAS = ['Que ilha linda!', 'HAHAHA! Areia nos pés!', 'Aqui vai ficar minha casa!', 'Vou construir um barco!',
+  'ÔÔÔÔ! Que dia bonito!', 'Um dia isso aqui vira uma vila!', 'Ali dá uma bela taverna!', 'Escuta só esse mar!'];
+const sortear = lista => lista[Math.floor(Math.random() * lista.length)];
+function decidirProximaAcao() {
+  const livres = [...MUNDO.grade.keys()].filter(k => MUNDO.grade.get(k) === null);
+  const [i, j] = sortear(livres).split(',').map(Number);
+  return { ir: [i, j], fala: Math.random() < 0.45 ? sortear(FALAS) : null, rosto: sortear(['sorriso', 'gargalhada', 'encantado', 'sorriso']) };
+}
+
+// =====================================================================
+// 9. ANDAR: o Bjarki vai até um ponto, virando e balançando as pernas
+// =====================================================================
+const ESTADO = { modo: 'parado', destino: null, paradas: [], fimParado: 1.5, passear: true };
+const VELOCIDADE = 1.7;
+bjarki.position.set(0, alturaEm(0, 0), 0);
+const status = document.getElementById('status');
+
+function irPara(x, z, motivo) {
+  // monta a lista de "paradas" (centros dos quadradinhos) desviando das árvores
+  const de = celulaLivreMaisPerto(bjarki.position.x, bjarki.position.z), ate = celulaLivreMaisPerto(x, z);
+  const caminho = de && ate && acharCaminho(de, ate);
+  if (!caminho) return false;
+  ESTADO.paradas = caminho.slice(1).map(([i, j]) => MUNDO.centroDa(i, j));
+  const [ci, cj] = MUNDO.celulaEm(x, z);
+  if (MUNDO.livre(ci, cj) || tipoDoChao(x, z) === 'areia') ESTADO.paradas.push(V(x, 0, z));   // termina no ponto exato
+  if (!ESTADO.paradas.length) ESTADO.paradas.push(MUNDO.centroDa(...ate));
+  ESTADO.destino = ESTADO.paradas.shift();
+  ESTADO.modo = 'andando';
+  status.textContent = motivo || 'Andando...';
+  return true;
+}
+MUNDO.irPara = (i, j) => { const c = MUNDO.centroDa(i, j); return irPara(c.x, c.z, 'Indo para o quadradinho ' + i + ', ' + j); };
+window.bjarkiMundo = MUNDO;             // dá para mexer pelo console do navegador (F12), ex.: bjarkiMundo.irPara(2, 3)
+
+function atualizarCaminhada(dt, t) {   // move e vira o Bjarki; as pernas quem mexe é o bjarki.js
+  if (ESTADO.modo === 'andando') {
+    const dx = ESTADO.destino.x - bjarki.position.x, dz = ESTADO.destino.z - bjarki.position.z, d = Math.hypot(dx, dz);
+    if (ESTADO.paradas.length && d < 0.9) {
+      ESTADO.destino = ESTADO.paradas.shift();                   // chegou numa parada do caminho: segue para a próxima
+    } else if (d < 0.2) {
+      ESTADO.modo = 'parado';
+      ESTADO.fimParado = t + 1.5 + Math.random() * 3;
+      status.textContent = 'Olhando em volta...';
+      bj.rosto = sortear(['gargalhada', 'sorriso', 'encantado']);
+      if (Math.random() < 0.3) fazer('comemorar', 1.8); else if (Math.random() < 0.5) falar(sortear(FALAS));
+    } else {
+      // vira devagarinho para o destino
+      const alvo = Math.atan2(dx, dz);
+      let dif = alvo - bjarki.rotation.y;
+      dif = Math.atan2(Math.sin(dif), Math.cos(dif));
+      bjarki.rotation.y += dif * (1 - Math.pow(0.002, dt));
+      // só anda para frente quando já está mais ou menos virado (fica mais natural)
+      const vel = VELOCIDADE * suave(1.2, 0.3, Math.abs(dif)) * (ESTADO.paradas.length ? 1 : Math.min(1, d / 1.2 + 0.3));
+      bjarki.position.x += Math.sin(bjarki.rotation.y) * vel * dt;
+      bjarki.position.z += Math.cos(bjarki.rotation.y) * vel * dt;
+    }
+  } else if (ESTADO.passear && t > ESTADO.fimParado && bj.acao === 'cinto') {
+    const plano = decidirProximaAcao();
+    if (MUNDO.irPara(...plano.ir)) {
+      bj.rosto = plano.rosto;
+      if (plano.fala) falar(plano.fala);
+    } else ESTADO.fimParado = t + 0.3;                           // lugar sem caminho: escolhe outro
+  }
+  bjarki.position.y = alturaEm(bjarki.position.x, bjarki.position.z);
+}
+
+// =====================================================================
+// 10. AÇÕES, FALAS E BOTÕES
+// =====================================================================
+let tempo = 0, seguir = true;
+const bolha = document.getElementById('bubble');
+let fimFala = 0;
+function falar(texto) { bolha.textContent = texto; bolha.classList.add('on'); fimFala = tempo + 2.8; }
+function fazer(nome, dur, fala) { bj.fazer(nome, dur); if (fala) falar(fala); }
+const alternar = (btn, v) => btn.setAttribute('aria-pressed', v);
+document.getElementById('bAcenar').onclick = () => fazer('acenar', 3.5, 'Oiê! Vem pra ilha!');
+document.getElementById('bSeguir').onclick = e => alternar(e.currentTarget, seguir = !seguir);
+document.getElementById('bGrade').onclick = e => alternar(e.currentTarget, linhasGrade.visible = !linhasGrade.visible);
+document.getElementById('bPassear').onclick = e => {
+  alternar(e.currentTarget, ESTADO.passear = !ESTADO.passear);
+  if (!ESTADO.passear && ESTADO.modo === 'parado') status.textContent = 'Esperando você clicar na grama';
+};
+
+// =====================================================================
+// 11. CÂMERA (arrastar para girar, rodinha/pinça para zoom, clique para mandar ele andar)
+// (o controle da câmera também vem do bjarki.js)
+// =====================================================================
+const raycaster = new THREE.Raycaster();
+const cam = Bjarki.controleOrbital(canvas, camera, {
+  teta: 0.6, fi: 1.3, dist: 22, distMin: 7, distMax: 130, fiMax: 1.45, alvo: V(0, 1.8, 0),
+  aoClicar: clicar
+});
+function clicar(ponto) {
+  raycaster.setFromCamera(ponto, camera);
+  if (raycaster.intersectObject(bjarki, true).length) { fazer('comemorar', 1.8, 'HAHAHA!'); return; }
+  const naArvore = raycaster.intersectObject(VEGETACAO, true)[0];
+  if (naArvore) {
+    let o = naArvore.object; while (o && !o.userData.celula) o = o.parent;
+    if (o) {                                                     // clicou numa árvore: ele vai até o lado dela
+      const [i, j] = o.userData.celula, viz = [[1, 0], [-1, 0], [0, 1], [0, -1]].map(([a, b]) => [i + a, j + b]).filter(c => MUNDO.livre(...c));
+      if (viz.length) {
+        viz.sort((a, b) => Math.hypot(a[0] * CELULA - bjarki.position.x, a[1] * CELULA - bjarki.position.z) - Math.hypot(b[0] * CELULA - bjarki.position.x, b[1] * CELULA - bjarki.position.z));
+        const c = MUNDO.centroDa(...viz[0]);
+        if (irPara(c.x, c.z, 'Indo ver a árvore!')) falar(sortear(['Que árvore bonita!', 'Daqui sai uma boa madeira!', 'Vou abraçar essa árvore!']));
+      }
+      return;
+    }
+  }
+  const hit = raycaster.intersectObject(chao)[0];
+  if (!hit) return;
+  if (tipoDoChao(hit.point.x, hit.point.z) === 'agua') { falar('Brrr! Sem barco eu não vou!'); return; }
+  if (!irPara(hit.point.x, hit.point.z, 'Indo aonde você clicou!')) falar('Hmm, não dá pra chegar ali...');
+  else if (Math.random() < 0.5) falar(sortear(['Tô indo!', 'Pode deixar!', 'Lá vou eu!']));
+}
+function ajustar() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.zoom = camera.aspect < 0.8 ? 0.7 : 1;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', ajustar);
+ajustar();
+
+// =====================================================================
+// 12. LOOP DE ANIMAÇÃO (~60 vezes por segundo)
+// =====================================================================
+const relogio = new THREE.Clock(), topoCabeca = V();
+function animar() {
+  const dt = Math.min(relogio.getDelta(), 0.05);
+  tempo += dt;
+  const t = tempo;
+  atualizarCaminhada(dt, t);
+  bj.atualizar(dt, t, { andando: ESTADO.modo === 'andando' });
+
+  // sol e sombra acompanham o Bjarki
+  sol.target.position.copy(bjarki.position);
+  sol.position.copy(bjarki.position).add(SOL_OFFSET);
+
+  // ondinhas da espuma e nuvens passeando
+  for (const a of ARVORES) a.obj.rotation.z = Math.sin(t * 0.9 + a.fase) * 0.015;   // árvores balançando no vento
+  espuma.scale.setScalar(1 + Math.sin(t * 0.9) * 0.012);
+  espuma.material.opacity = 0.55 + Math.sin(t * 0.9 + 1) * 0.2;
+  for (const n of NUVENS) { const a = n.vel * dt; const { x, z } = n.g.position; n.g.position.x = x * Math.cos(a) - z * Math.sin(a); n.g.position.z = x * Math.sin(a) + z * Math.cos(a); }
+
+  // câmera
+  const foco = seguir ? V(bjarki.position.x, bjarki.position.y + 1.8, bjarki.position.z) : V(0, 1.8, 0);
+  cam.alvo.lerp(foco, 1 - Math.pow(0.05, dt));
+  cam.posicionar();
+
+  if (t > fimFala) bolha.classList.remove('on');
+  bj.cabeca.getWorldPosition(topoCabeca); topoCabeca.y += 1.4;
+  topoCabeca.project(camera);
+  bolha.style.left = (topoCabeca.x * 0.5 + 0.5) * innerWidth + 'px';
+  bolha.style.top = (-topoCabeca.y * 0.5 + 0.5) * innerHeight + 'px';
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(animar);
+}
+animar();
+setTimeout(() => falar('ÔÔÔÔ! Uma ilha só minha!'), 600);
+}
+</script>
+</body>
+</html>

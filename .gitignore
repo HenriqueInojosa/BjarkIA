@@ -1,0 +1,15 @@
+# Segredos (NUNCA subir a chave da API)
+.env
+.env.*
+!.env.example
+
+# Node / Firebase
+node_modules/
+.firebase/
+firebase-debug.log*
+firestore-debug.log*
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini

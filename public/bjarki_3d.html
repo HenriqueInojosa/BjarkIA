@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bjarki em 3D</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&display=swap" rel="stylesheet">
+<style>
+/* VOICE: caloroso, brincalhão, risonho como o próprio Bjarki
+   IDEA: um boneco colecionável numa vitrine de inverno
+   PICTURE: o Bjarki chibi em 3D, grande, ocupando a tela (o personagem vem do arquivo bjarki.js)
+   COLOUR and TYPE: céu azul-gelo, laranja da barba como destaque, Baloo 2 arredondada
+   LAYOUT: palco cheio; título pequeno no canto, botões em linha embaixo */
+:root{color-scheme:light;--ink:#1d2a44;--accent:#e8832a;--card:rgba(255,255,255,.84)}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;overflow:hidden}
+body{font:16px/1.5 "Baloo 2",system-ui,sans-serif;color:var(--ink);
+  background:radial-gradient(120% 90% at 50% 38%,#fff6e6 0%,#d3eafb 45%,#80b3e0 100%)}
+#stage{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+#stage:active{cursor:grabbing}
+.top{position:fixed;top:14px;left:16px;right:16px;pointer-events:none}
+h1{margin:0;font-size:clamp(30px,5vw,46px);line-height:1.05;font-weight:800}
+.top p{margin:2px 0 0;font-size:15px;color:#33476b}
+.controles{position:fixed;left:0;right:0;bottom:14px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:0 12px}
+.bar{display:flex;flex-wrap:wrap;gap:6px 8px;justify-content:center;align-items:center}
+.rot{font-weight:800;font-size:14px;color:#33476b;margin-right:2px}
+.rostos button{font-size:15px;padding:6px 14px}
+button{font:700 16px "Baloo 2",system-ui,sans-serif;min-height:44px;padding:6px 18px;border:0;border-radius:999px;
+  background:var(--card);color:var(--ink);box-shadow:0 4px 14px rgba(29,42,68,.18);cursor:pointer;backdrop-filter:blur(6px)}
+button:hover{background:#fff}
+button:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button[aria-pressed=true]{background:var(--accent);color:#fff}
+.bubble{position:fixed;left:0;top:0;transform:translate(-50%,-100%);background:#fff;color:var(--ink);
+  font-weight:800;font-size:clamp(17px,2.4vw,24px);padding:8px 16px;border-radius:18px;white-space:nowrap;
+  box-shadow:0 6px 18px rgba(29,42,68,.2);opacity:0;transition:opacity .25s;pointer-events:none}
+.bubble::after{content:"";position:absolute;left:50%;bottom:-10px;margin-left:-10px;border:10px solid transparent;border-bottom:0;border-top-color:#fff}
+.bubble.on{opacity:1}
+#erro{position:fixed;inset:0;display:none;place-items:center;text-align:center;padding:24px;font-size:18px}
+@media(max-width:600px){.top p{font-size:13px}button,.rostos button{padding:5px 11px;font-size:14px}.rot{display:none}}
+</style>
+</head>
+<body>
+<canvas id="stage" aria-label="Bjarki em 3D, rindo com as mãos no cinto"></canvas>
+<div class="top">
+  <h1>Bjarki</h1>
+  <p>Arraste para girar · role ou belisque para zoom · clique nele!</p>
+</div>
+<div class="bubble" id="bubble"></div>
+<div class="controles">
+  <div class="bar rostos" role="group" aria-label="Expressões">
+    <span class="rot">Rosto</span>
+    <button data-rosto="gargalhada" aria-pressed="true">Gargalhada</button>
+    <button data-rosto="sorriso" aria-pressed="false">Sorriso</button>
+    <button data-rosto="piscadinha" aria-pressed="false">Piscadinha</button>
+    <button data-rosto="surpreso" aria-pressed="false">Surpreso</button>
+    <button data-rosto="semgraca" aria-pressed="false">Sem graça</button>
+    <button data-rosto="encantado" aria-pressed="false">Encantado</button>
+  </div>
+  <div class="bar" role="group" aria-label="Ações">
+    <span class="rot">Ação</span>
+    <button id="bJoinha">Joinha</button>
+    <button id="bAcenar">Acenar</button>
+    <button id="bComemorar">Comemorar</button>
+    <button id="bGirar" aria-pressed="true">Girar sozinho</button>
+  </div>
+</div>
+<div id="erro">Não consegui carregar o Three.js. Verifique sua internet e recarregue a página.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<!-- O Bjarki mora neste arquivo separado (precisa estar na MESMA pasta que esta página) -->
+<script src="bjarki.js"></script>
+<script>
+{
+if (!window.THREE || !window.Bjarki) {
+  const erro = document.getElementById('erro');
+  if (window.THREE) erro.textContent = 'Não achei o arquivo bjarki.js. Ele precisa estar na mesma pasta que esta página.';
+  erro.style.display = 'grid';
+  throw new Error('faltou THREE ou bjarki.js');
+}
+const { V } = Bjarki;
+
+// =====================================================================
+// 1. CENA, CÂMERA, RENDERIZADOR E LUZES
+// =====================================================================
+const canvas = document.getElementById('stage');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.outputEncoding = THREE.sRGBEncoding;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 100);
+
+scene.add(new THREE.HemisphereLight(0xe4f2ff, 0xffe2c4, 0.6));
+const sol = new THREE.DirectionalLight(0xfff1dd, 0.85);
+sol.position.set(4, 9, 7);
+sol.castShadow = true;
+sol.shadow.mapSize.set(1024, 1024);
+Object.assign(sol.shadow.camera, { left: -3, right: 3, top: 5, bottom: -1.5 });
+scene.add(sol);
+const contraLuz = new THREE.DirectionalLight(0xffc68e, 0.3);
+contraLuz.position.set(-5, 4, -6);
+scene.add(contraLuz);
+
+// =====================================================================
+// 2. O BJARKI (vem pronto do bjarki.js) + um pedestal de neve para ele pisar
+// =====================================================================
+const bjarki = Bjarki.criarBjarki(renderer);
+scene.add(bjarki.grupo);
+const chao = new THREE.Mesh(new THREE.CylinderGeometry(1.9, 2.05, 0.3, 64),
+  new THREE.MeshToonMaterial({ color: 0xeaf3fb }));
+chao.position.y = -0.15;
+chao.receiveShadow = true;
+scene.add(chao);
+
+// =====================================================================
+// 3. FALAS E BOTÕES
+// =====================================================================
+let girar = true, tempo = 0;
+if (matchMedia('(prefers-reduced-motion: reduce)').matches) { girar = false; document.getElementById('bGirar').setAttribute('aria-pressed', 'false'); }
+const FALAS = ['ÔÔÔÔ! Que dia bonito!', 'HAHAHA!', 'Eu viro um ursão!', 'Vamos construir um barco!',
+  'Um dia eu viro Lontruk!', 'Fica mais um pouco!', 'HAHAH! Tá tudo ótimo!'];
+const bolha = document.getElementById('bubble');
+let fimFala = 0, proxFala = 2;
+function falar(texto) { bolha.textContent = texto; bolha.classList.add('on'); fimFala = tempo + 2.6; proxFala = tempo + 7; }
+function fazer(nome, dur, fala) { bjarki.fazer(nome, dur); falar(fala || FALAS[Math.floor(Math.random() * FALAS.length)]); }
+document.querySelectorAll('[data-rosto]').forEach(btn => btn.addEventListener('click', () => {
+  bjarki.rosto = btn.dataset.rosto;
+  document.querySelectorAll('[data-rosto]').forEach(b => b.setAttribute('aria-pressed', b === btn));
+  falar(bjarki.EXPR[bjarki.rosto].fala);
+}));
+document.getElementById('bJoinha').onclick = () => fazer('joinha', 3.5, 'Joinha pra você!');
+document.getElementById('bAcenar').onclick = () => fazer('acenar', 3.5, 'Oiê! Tudo bem?');
+document.getElementById('bComemorar').onclick = () => fazer('comemorar', 1.8, 'HAHAHA!');
+document.getElementById('bGirar').onclick = e => { girar = !girar; e.currentTarget.setAttribute('aria-pressed', girar); };
+
+// =====================================================================
+// 4. CÂMERA (arrastar, rodinha, pinça) — clique no Bjarki = ele comemora
+// =====================================================================
+const raio = new THREE.Raycaster();
+const cam = Bjarki.controleOrbital(canvas, camera, {
+  teta: 0.35, fi: 1.38, dist: 9.5, distMin: 4.5, distMax: 16, alvo: V(0, 1.75, 0),
+  aoClicar(ponto) {
+    raio.setFromCamera(ponto, camera);
+    if (raio.intersectObject(bjarki.grupo, true).length) fazer('comemorar', 1.8);
+  }
+});
+function ajustar() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.zoom = camera.aspect < 0.8 ? 0.72 : 1;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', ajustar);
+ajustar();
+
+// =====================================================================
+// 5. LOOP DE ANIMAÇÃO (~60 vezes por segundo)
+// =====================================================================
+const relogio = new THREE.Clock(), topoCabeca = V();
+function animar() {
+  const dt = Math.min(relogio.getDelta(), 0.05);
+  tempo += dt;
+  if (girar && !cam.segurando) cam.teta += dt * 0.25;
+  bjarki.atualizar(dt, tempo);
+  cam.posicionar();
+
+  if (tempo > proxFala) falar(FALAS[Math.floor(Math.random() * FALAS.length)]);
+  if (tempo > fimFala) bolha.classList.remove('on');
+  bjarki.cabeca.getWorldPosition(topoCabeca); topoCabeca.y += 1.4;
+  topoCabeca.project(camera);
+  bolha.style.left = (topoCabeca.x * 0.5 + 0.5) * innerWidth + 'px';
+  bolha.style.top = (-topoCabeca.y * 0.5 + 0.5) * innerHeight + 'px';
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(animar);
+}
+animar();
+}
+</script>
+</body>
+</html>
