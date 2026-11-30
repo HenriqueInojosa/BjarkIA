@@ -13,3 +13,10 @@ firestore-debug.log*
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Python
+__pycache__/
+.venv/
+
+# Memória do Bjarki no teste local (fica só no seu PC)
+cerebro/memoria.json
