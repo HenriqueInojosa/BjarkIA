@@ -443,7 +443,8 @@ async function pensar() {
     painel.objetivo.textContent = d.objetivo;
     anotarNoDiario('agora', d.diario);
     IA.custo += dados.custo;
-    painel.custo.textContent = 'Gasto desta sessão: US$ ' + IA.custo.toFixed(3) + ' · pensamentos restantes: ' + dados.restantes;
+    painel.custo.textContent = 'Gasto desta sessão: US$ ' + dados.gasto.toFixed(3) + ' de US$ ' + dados.limite_dolares.toFixed(2) +
+      ' · pensamentos restantes: ' + dados.restantes;
   } catch (e) {
     IA.eventos.unshift(...eventos);
     ligarIA(false);                                               // em caso de erro, desliga para não gastar à toa
@@ -643,7 +644,8 @@ fetch('/api/estado').then(r => { if (!r.ok) throw new Error(); return r.json(); 
   painel.objetivo.textContent = dados.memoria.objetivo;
   for (const d of dados.memoria.diario.slice(-15)) anotarNoDiario(d.quando, d.texto);
   for (const o of dados.memoria.obras) construir(o, o.onde.i, o.onde.j, true);
-  painel.custo.textContent = 'Pensamentos restantes nesta execução: ' + dados.restantes;
+  painel.custo.textContent = 'Pensamentos restantes nesta execução: ' + dados.restantes +
+    (dados.modelo === 'ensaio' ? '' : ' · limite de gasto: US$ ' + dados.limite_dolares.toFixed(2));
   ligarIA(true);
   painel.pensa.textContent = 'Acordando...';
 }).catch(() => {

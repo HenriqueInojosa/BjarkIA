@@ -41,6 +41,7 @@ load_dotenv(PASTA_PROJETO / ".env")                         # lê o .env e coloc
 MODELO = os.getenv("MODELO", "claude-opus-5-5")             # o modelo é escolha sua (no .env)
 ESFORCO = os.getenv("ESFORCO", "medium")                    # low / medium / high: quanto ele "pensa"
 LIMITE_PENSAMENTOS = int(os.getenv("LIMITE_PENSAMENTOS", "30"))   # trava de segurança de gastos por execução
+LIMITE_DOLARES = float(os.getenv("LIMITE_DOLARES", "1.00"))       # trava de gasto: no máximo isto (em US$) por execução
 PORTA = int(os.getenv("PORTA", "8000"))
 ENSAIO = "--ensaio" in sys.argv
 
@@ -130,6 +131,12 @@ Faça construções bonitas e caprichadas, com 5 a 25 peças, e não repita semp
 trava = threading.Lock()          # evita duas gravações ao mesmo tempo
 pensamentos_feitos = 0
 custo_total = 0.0
+maior_custo = 0.0                 # o pensamento mais caro até agora (para prever se o próximo passaria do limite)
+
+
+def estourou_o_dinheiro():
+    """True se o próximo pensamento puder passar do LIMITE_DOLARES (usa o pensamento mais caro como estimativa)."""
+    return not ENSAIO and custo_total + maior_custo > LIMITE_DOLARES
 
 
 def carregar_memoria():
@@ -175,7 +182,7 @@ cliente = None if ENSAIO else anthropic.Anthropic()   # o SDK pega a chave ANTHR
 
 
 def pensar_com_claude(situacao, mem):
-    global custo_total
+    global custo_total, maior_custo
     resposta = cliente.messages.parse(
         model=MODELO,
         max_tokens=16000,
@@ -194,8 +201,9 @@ def pensar_com_claude(situacao, mem):
     u = resposta.usage
     custo = (u.input_tokens * entrada + u.output_tokens * saida) / 1_000_000
     custo_total += custo
+    maior_custo = max(maior_custo, custo)
     print(f"  tokens: {u.input_tokens} de entrada, {u.output_tokens} de saída  ->  US$ {custo:.4f}"
-          f"  (total desta execução: US$ {custo_total:.4f})")
+          f"  (total desta execução: US$ {custo_total:.4f} de US$ {LIMITE_DOLARES:.2f})")
     return resposta.parsed_output, custo
 
 
@@ -246,16 +254,21 @@ class Servidor(SimpleHTTPRequestHandler):
             with trava:
                 mem = carregar_memoria()
             return self.responder(200, {"modelo": "ensaio" if ENSAIO else MODELO, "memoria": mem,
-                                        "restantes": LIMITE_PENSAMENTOS - pensamentos_feitos})
+                                        "restantes": LIMITE_PENSAMENTOS - pensamentos_feitos,
+                                        "gasto": custo_total, "limite_dolares": LIMITE_DOLARES})
         return super().do_GET()             # qualquer outro endereço: entrega os arquivos da pasta public/
 
     def do_POST(self):
         global pensamentos_feitos
         if self.path == "/api/pensar":
+            situacao = self.ler_json()      # lê o pedido inteiro primeiro (senão o Windows corta a conexão)
             if pensamentos_feitos >= LIMITE_PENSAMENTOS:
                 return self.responder(429, {"erro": f"Limite de {LIMITE_PENSAMENTOS} pensamentos atingido. "
                                                     "Reinicie o servidor para continuar."})
-            situacao = self.ler_json()
+            if estourou_o_dinheiro():
+                print(f"  Limite de US$ {LIMITE_DOLARES:.2f} atingido (gasto: US$ {custo_total:.4f}). O Bjarki foi descansar.")
+                return self.responder(429, {"erro": f"Limite de US$ {LIMITE_DOLARES:.2f} desta sessão atingido "
+                                                    f"(gasto: US$ {custo_total:.3f}). Reinicie o servidor para continuar."})
             with trava:
                 mem = carregar_memoria()
             pensamentos_feitos += 1
@@ -282,7 +295,8 @@ class Servidor(SimpleHTTPRequestHandler):
                 salvar_memoria(mem)
             print("  Bjarki pensou:", decisao.pensamento)
             return self.responder(200, {"decisao": decisao.model_dump(), "custo": custo,
-                                        "restantes": LIMITE_PENSAMENTOS - pensamentos_feitos})
+                                        "restantes": LIMITE_PENSAMENTOS - pensamentos_feitos,
+                                        "gasto": custo_total, "limite_dolares": LIMITE_DOLARES})
 
         if self.path == "/api/construido":   # a ilha avisa: "terminei de construir isto aqui"
             obra = self.ler_json()
@@ -305,7 +319,7 @@ if __name__ == "__main__":
     print("=" * 60)
     print(f" Cérebro do Bjarki ligado em {endereco}")
     print(f" Modo: {'ENSAIO (não gasta créditos)' if ENSAIO else f'{MODELO}, esforço {ESFORCO}'}")
-    print(f" Limite desta execução: {LIMITE_PENSAMENTOS} pensamentos")
+    print(f" Limite desta execução: {LIMITE_PENSAMENTOS} pensamentos ou US$ {LIMITE_DOLARES:.2f}, o que vier primeiro")
     print(" Para desligar: aperte Ctrl+C aqui no terminal")
     print("=" * 60)
     servidor = ThreadingHTTPServer(("127.0.0.1", PORTA), Servidor)

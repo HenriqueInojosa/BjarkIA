@@ -97,8 +97,8 @@ Cada "pensamento" (um plano de 1 a 5 passos, que dura mais ou menos 1 a 2 minuto
 | `claude-haiku-5-5` | ~US$ 0,002 | ~US$ 0,06 |
 
 Se você testar uns 15 minutos por dia com o Opus (~10 pensamentos), dá uns **US$ 12 a 24 por mês**. Travas de segurança:
-o servidor para depois de `LIMITE_PENSAMENTOS` (30 por padrão, ou seja, no máximo ~US$ 2,40 por vez que você liga),
-ele só pensa com a aba da ilha **visível**, e desliga sozinho se der erro. O gasto real aparece no painel e no PowerShell.
+o servidor para depois de `LIMITE_PENSAMENTOS` (30 por padrão) ou de gastar `LIMITE_DOLARES` (US$ 1,00 por padrão),
+o que vier primeiro, cada vez que você liga. Ele só pensa com a aba da ilha **visível**, e desliga sozinho se der erro. O gasto real aparece no painel e no PowerShell.
 
 ## Colocar na internet (Firebase Hosting)
 
