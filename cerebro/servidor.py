@@ -62,8 +62,10 @@ PRECOS = {
 # ---------------------------------------------------------------------
 # 2. O FORMATO DA RESPOSTA (o "formulário" que o Claude preenche)
 # ---------------------------------------------------------------------
-# Usamos "structured outputs": o Claude é obrigado a responder exatamente neste formato,
-# então o JavaScript da ilha sempre entende a resposta.
+# O Claude responde em JSON seguindo este formato, e o Python CONFERE a resposta (com o pydantic).
+# (Antes usávamos "structured outputs" estrito, mas o formato ficou grande demais para a API compilar:
+#  dava o erro 400 "compiled grammar is too large". Agora a conferência é feita aqui no Python.)
+# Quase todo campo tem um valor padrão: se o Claude esquecer um detalhe, a resposta ainda vale.
 # Nada aqui é "pronto": não existe "pescar" nem "barco" no código. Existem só PEÇAS (para montar
 # qualquer objeto) e VERBOS genéricos (pegar, colocar, entrar, mover, usar...). O Bjarki combina.
 
@@ -73,74 +75,74 @@ class Celula(BaseModel):
 
 
 class Ponto(BaseModel):
-    x: float
-    y: float
-    z: float
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
 
 
 class Peca(BaseModel):
     forma: Literal["bloco", "cilindro", "cone", "piramide", "esfera", "capsula", "torus", "torno", "extrusao", "tubo"]
-    cor: str = Field(description="cor em hexadecimal, ex. #8b5a2b")
-    acabamento: Literal["fosco", "brilhante", "metal", "vidro", "luz"]
-    x: float = Field(description="CENTRO da peça, em metros, a partir da origem do objeto")
-    y: float = Field(description="CENTRO da peça: altura em metros acima da origem do objeto")
-    z: float = Field(description="CENTRO da peça, em metros (+z é a frente do objeto)")
-    largura: float = Field(description="tamanho em x, em metros (tubo: grossura; torus: diâmetro)")
-    altura: float = Field(description="tamanho em y, em metros")
-    profundidade: float = Field(description="tamanho em z, em metros (extrusao: espessura; torus: grossura do aro)")
-    giro: float = Field(description="graus em volta do eixo vertical (y)")
-    inclinacao: float = Field(description="graus em volta do eixo x (tomba para frente/trás)")
-    rolagem: float = Field(description="graus em volta do eixo z (tomba para os lados)")
-    pontos: list[Ponto] = Field(description="só para torno (x=raio, y=altura), extrusao (contorno em x,y) "
-                                            "e tubo (caminho 3D). Lista vazia nas outras formas")
-    so_no_estado: str = Field(description="a peça só aparece quando o objeto está neste estado; vazio = sempre")
-    anima: Literal["nada", "girar", "balancar", "pulsar", "flutuar"]
+    cor: str = Field("#8b5a2b", description="cor em hexadecimal, ex. #8b5a2b")
+    acabamento: Literal["fosco", "brilhante", "metal", "vidro", "luz"] = "fosco"
+    x: float = Field(0.0, description="CENTRO da peça, em metros, a partir da origem do objeto")
+    y: float = Field(0.0, description="CENTRO da peça: altura em metros acima da origem do objeto")
+    z: float = Field(0.0, description="CENTRO da peça, em metros (+z é a frente do objeto)")
+    largura: float = Field(1.0, description="tamanho em x, em metros (tubo: grossura; torus: diâmetro)")
+    altura: float = Field(1.0, description="tamanho em y, em metros")
+    profundidade: float = Field(1.0, description="tamanho em z, em metros (extrusao: espessura; torus: grossura do aro)")
+    giro: float = Field(0.0, description="graus em volta do eixo vertical (y)")
+    inclinacao: float = Field(0.0, description="graus em volta do eixo x (tomba para frente/trás)")
+    rolagem: float = Field(0.0, description="graus em volta do eixo z (tomba para os lados)")
+    pontos: list[Ponto] = Field([], description="só para torno (x=raio, y=altura), extrusao (contorno em x,y) "
+                                                "e tubo (caminho 3D). Lista vazia nas outras formas")
+    so_no_estado: str = Field("", description="a peça só aparece quando o objeto está neste estado; vazio = sempre")
+    anima: Literal["nada", "girar", "balancar", "pulsar", "flutuar"] = "nada"
 
 
 class Lugar(BaseModel):
     nome: str = Field(description="nome do lugar, ex. 'gancho 1', 'banco', 'dentro'")
     tipo: Literal["guardar", "sentar", "ficar_em_pe"]
-    x: float
-    y: float
-    z: float
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
 
 
 class Objeto(BaseModel):
     nome: str = Field(description="nome curto e único, ex. 'vara de pesca'")
-    para_que_serve: str = Field(description="para que serve e como se usa, em 1 frase")
+    para_que_serve: str = Field("", description="para que serve e como se usa, em 1 frase")
     tipo: Literal["fixo", "carregavel", "veiculo_terra", "barco"]
-    onde: Celula = Field(description="quadradinho de grama livre onde fica (ignorado em carregavel)")
-    pega: Ponto = Field(description="onde a mão segura (só carregavel; senão 0,0,0)")
-    estado: str = Field(description="estado inicial, ex. 'apagada'; vazio se não tiver")
+    onde: Celula = Field(Celula(i=0, j=0), description="quadradinho de grama livre onde fica (ignorado em carregavel)")
+    pega: Ponto = Field(Ponto(), description="onde a mão segura (só carregavel; senão 0,0,0)")
+    estado: str = Field("", description="estado inicial, ex. 'apagada'; vazio se não tiver")
     pecas: list[Peca] = Field(description="de 1 a 40 peças")
-    lugares: list[Lugar] = Field(description="lugares onde dá para guardar coisas ou sentar; pode ser vazio")
+    lugares: list[Lugar] = Field([], description="lugares onde dá para guardar coisas ou sentar; pode ser vazio")
 
 
 class Uso(BaseModel):
     movimento: Literal["lancar", "balancar", "puxar", "girar", "bater", "levantar", "mexer"]
     tentativa: str = Field(description="o que você está tentando fazer, ex. 'pescar um peixe'")
-    dificil: bool = Field(description="true se pode dar errado com facilidade (o mundo sorteia)")
-    se_der_certo: str = Field(description="frase curta do que acontece se der certo")
-    se_der_errado: str = Field(description="frase curta do que acontece se der errado")
-    novo_estado: str = Field(description="novo estado do objeto se der certo; vazio = não muda")
-    ganha: Optional[Objeto] = Field(description="objeto novo que aparece se der certo (ex. o peixe), ou null")
+    dificil: bool = Field(False, description="true se pode dar errado com facilidade (o mundo sorteia)")
+    se_der_certo: str = Field("Deu certo!", description="frase curta do que acontece se der certo")
+    se_der_errado: str = Field("Não deu certo...", description="frase curta do que acontece se der errado")
+    novo_estado: str = Field("", description="novo estado do objeto se der certo; vazio = não muda")
+    ganha: Optional[Objeto] = Field(None, description="objeto novo que aparece se der certo (ex. o peixe), ou null")
 
 
 class Acao(BaseModel):
     verbo: Literal["pegar", "colocar", "largar", "entrar", "sair", "mover", "usar"]
-    objeto: str = Field(description="nome do objeto alvo (vazio para largar, sair e mover)")
-    lugar: str = Field(description="nome do lugar dentro do objeto (colocar/entrar); vazio = qualquer livre")
-    destino: Optional[Celula] = Field(description="só para mover: quadradinho de destino; senão null")
-    uso: Optional[Uso] = Field(description="só para usar; senão null")
+    objeto: str = Field("", description="nome do objeto alvo (vazio para largar, sair e mover)")
+    lugar: str = Field("", description="nome do lugar dentro do objeto (colocar/entrar); vazio = qualquer livre")
+    destino: Optional[Celula] = Field(None, description="só para mover: quadradinho de destino; senão null")
+    uso: Optional[Uso] = Field(None, description="só para usar; senão null")
 
 
 class Passo(BaseModel):
-    ir_para: Optional[Celula] = Field(description="quadradinho para onde andar, ou null para ficar")
-    fala: Optional[str] = Field(description="frase curta que aparece no balão (até ~60 letras), ou null")
-    rosto: Literal["sorriso", "gargalhada", "encantado", "surpreso", "piscadinha", "semgraca"]
-    gesto: Optional[Literal["acenar", "comemorar", "joinha"]]
-    criar: Optional[Objeto] = Field(description="objeto novo para criar, ou null")
-    acao: Optional[Acao] = Field(description="uma ação com objetos, ou null")
+    ir_para: Optional[Celula] = Field(None, description="quadradinho para onde andar, ou null para ficar")
+    fala: Optional[str] = Field(None, description="frase curta que aparece no balão (até ~60 letras), ou null")
+    rosto: Literal["sorriso", "gargalhada", "encantado", "surpreso", "piscadinha", "semgraca"] = "sorriso"
+    gesto: Optional[Literal["acenar", "comemorar", "joinha"]] = None
+    criar: Optional[Objeto] = Field(None, description="objeto novo para criar, ou null")
+    acao: Optional[Acao] = Field(None, description="uma ação com objetos, ou null")
 
 
 class Decisao(BaseModel):
@@ -148,7 +150,7 @@ class Decisao(BaseModel):
     objetivo: str = Field(description="seu grande objetivo atual (pode manter ou mudar)")
     passos: list[Passo] = Field(description="de 1 a 5 passos, executados em ordem")
     diario: str = Field(description="uma anotação curta para o seu diário/memória")
-    resumo_da_memoria: Optional[str] = Field(description="só quando pedirem: o resumo novo da sua memória; senão null")
+    resumo_da_memoria: Optional[str] = Field(None, description="só quando pedirem: o resumo novo da sua memória; senão null")
 
 
 # ---------------------------------------------------------------------
@@ -212,6 +214,15 @@ VERBOS (combine do seu jeito; ninguém programou "pescar" ou "cozinhar", é voc�
 
 Use a memória (resumo, diário e objetivo) para continuar o que vinha fazendo. Objetos caprichados têm
 de 5 a 30 peças. Não repita sempre a mesma coisa: invente objetos novos e jeitos novos de usar os antigos."""
+
+# Como o Claude deve escrever a resposta: só um JSON, no formato da classe Decisao (gerado automaticamente)
+FORMATO_JSON = json.dumps(Decisao.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+COMO_RESPONDER = f"""
+
+COMO RESPONDER
+Responda SÓ com um objeto JSON (nada de texto antes ou depois, nada de ```), seguindo este JSON Schema:
+{FORMATO_JSON}
+Use null nos campos que aceitam null quando não precisar deles."""
 
 
 # ---------------------------------------------------------------------
@@ -298,25 +309,19 @@ anotações: o que você fez, o que aprendeu, o que deu certo e errado, e seus s
 cliente = None if ENSAIO else anthropic.Anthropic()   # o SDK pega a chave ANTHROPIC_API_KEY do .env sozinho
 
 
-def pensar_com_claude(situacao, mem):
+def perguntar(mensagens):
+    """Uma ida ao Claude. Soma o custo e devolve a resposta inteira."""
     global custo_total, maior_custo
-    mensagem, n_antigas = montar_mensagem(situacao, mem)
     # "stream" = a resposta vai chegando aos pouquinhos (evita que respostas longas estourem o tempo)
     with cliente.messages.stream(
         model=MODELO,
         max_tokens=32000,
         thinking={"type": "adaptive"},
         output_config={"effort": ESFORCO},
-        system=PERSONALIDADE,
-        messages=[{"role": "user", "content": mensagem}],
-        output_format=Decisao,
+        system=PERSONALIDADE + COMO_RESPONDER,
+        messages=mensagens,
     ) as fluxo:
         resposta = fluxo.get_final_message()
-    if resposta.stop_reason == "refusal":
-        raise RuntimeError("O Claude recusou este pedido.")
-    if resposta.stop_reason == "max_tokens" or resposta.parsed_output is None:
-        raise RuntimeError("A resposta veio incompleta. Tente de novo.")
-
     entrada, saida = PRECOS.get(MODELO, (4.00, 20.00))
     u = resposta.usage
     custo = (u.input_tokens * entrada + u.output_tokens * saida) / 1_000_000
@@ -324,7 +329,40 @@ def pensar_com_claude(situacao, mem):
     maior_custo = max(maior_custo, custo)
     print(f"  tokens: {u.input_tokens} de entrada, {u.output_tokens} de saída  ->  US$ {custo:.4f}"
           f"  (total desta execução: US$ {custo_total:.4f} de US$ {LIMITE_DOLARES:.2f})")
-    return resposta.parsed_output, custo, n_antigas
+    if resposta.stop_reason == "refusal":
+        raise RuntimeError("O Claude recusou este pedido.")
+    if resposta.stop_reason == "max_tokens":
+        raise RuntimeError("A resposta veio incompleta. Tente de novo.")
+    return resposta, custo
+
+
+def ler_decisao(resposta):
+    """Tira o JSON do texto da resposta e confere se está no formato certo (senão dá erro)."""
+    texto = "".join(b.text for b in resposta.content if b.type == "text").strip()
+    inicio, fim = texto.find("{"), texto.rfind("}")
+    if inicio < 0 or fim < inicio:
+        raise ValueError("a resposta não tinha nenhum JSON")
+    return Decisao.model_validate_json(texto[inicio:fim + 1])
+
+
+def pensar_com_claude(situacao, mem):
+    mensagem, n_antigas = montar_mensagem(situacao, mem)
+    mensagens = [{"role": "user", "content": mensagem}]
+    resposta, custo = perguntar(mensagens)
+    try:
+        decisao = ler_decisao(resposta)
+    except ValueError as erro:          # JSON quebrado ou fora do formato: pede UMA vez para ele consertar
+        print("  (a resposta veio fora do formato, pedindo para o Claude consertar)")
+        mensagens += [{"role": "assistant", "content": resposta.content},
+                      {"role": "user", "content": f"Seu JSON veio com problema:\n{str(erro)[:1500]}\n"
+                                                  "Mande a resposta inteira de novo, só o JSON, corrigido."}]
+        resposta, custo2 = perguntar(mensagens)
+        custo += custo2
+        try:
+            decisao = ler_decisao(resposta)
+        except ValueError:
+            raise RuntimeError("O Claude respondeu fora do formato duas vezes. Tente de novo.")
+    return decisao, custo, n_antigas
 
 
 # ----- modo ensaio: um roteiro de teste que mostra os verbos novos, sem gastar nada -----
